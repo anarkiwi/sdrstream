@@ -112,6 +112,10 @@ v1::Value rx_error_value(const std::string &kind, int64_t time_ns);
 class RxPath {
 public:
   using NoticeFn = std::function<void(v1::Notice)>;
+  using LostFn = std::function<void(const std::string &reason)>;
+  // Consecutive hard read errors (Error::OTHER) after which the device is
+  // taken as gone: the reader stops until the next open and fn is called.
+  static constexpr int kLostAfter = 10;
 
   RxPath();
   ~RxPath();
@@ -119,6 +123,8 @@ public:
   RxPath &operator=(const RxPath &) = delete;
 
   void set_notice(NoticeFn fn);
+  // Called once, from the reader thread, when the device is lost.
+  void set_lost(LostFn fn);
 
   // Start reading source (not owned) with the given streamer.
   void open(RxSource *source, RxStreamer streamer);
@@ -184,6 +190,9 @@ private:
   mutable std::mutex m_;
   std::condition_variable cv_;
   NoticeFn notice_;
+  LostFn lost_fn_;
+  int hard_errors_ = 0;
+  bool lost_ = false;
   RxSource *source_ = nullptr;
   RxStreamer streamer_;
   bool stopping_ = false;
@@ -198,7 +207,9 @@ private:
   bool last_idle_ = true;
   bool need_time_ = true;
   uint64_t offset_ = 0;
-  std::optional<std::pair<int64_t, uint64_t>> base_; // (sample index, offset)
+  // (time, offset) of the last rx_time; a read whose time is half a sample
+  // or more from following on from it gets a new one.
+  std::optional<std::pair<int64_t, uint64_t>> base_;
   int64_t next_time_ns_ = 0;
   int64_t last_data_ns_ = 0;
   int64_t read_timeout_us_ = 100000;

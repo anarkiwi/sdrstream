@@ -17,8 +17,16 @@ int main(int argc, char **argv) {
   std::string vendor = vendor_env ? vendor_env : "";
   std::string log_level = "info";
   double status_interval = 5.0;
+  std::string unix_mode = "0660";
+  std::string unix_group;
   app.add_option("--listen", listen, "TCP address host:port to serve on");
   app.add_option("--unix", unix_sockets, "Unix socket path to serve on");
+  app.add_option("--unix-mode", unix_mode,
+                 "Octal permissions of the Unix sockets, e.g. 0666 for any "
+                 "local user")
+      ->capture_default_str();
+  app.add_option("--unix-group", unix_group,
+                 "Group (name or gid) to own the Unix sockets");
   app.add_option("--vendor", vendor,
                  "Vendor directory (uhd/images, bladerf/, soapy/); default "
                  "$SDRSTREAM_VENDOR");
@@ -31,8 +39,13 @@ int main(int argc, char **argv) {
       ->check(CLI::NonNegativeNumber);
   CLI11_PARSE(app, argc, argv);
 
+  sdrstreamd::ServerOptions options;
   try {
     sdrstream::setup_logging(log_level);
+    options.unix_mode = sdrstreamd::parse_unix_mode(unix_mode);
+    if (!unix_group.empty()) {
+      options.unix_group = sdrstreamd::parse_unix_group(unix_group);
+    }
   } catch (const std::exception &e) {
     std::cerr << e.what() << "\n";
     return 2;
@@ -48,7 +61,6 @@ int main(int argc, char **argv) {
   sigaddset(&signals, SIGTERM);
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
 
-  sdrstreamd::ServerOptions options;
   options.listen = listen;
   options.unix_sockets = unix_sockets;
   options.core.vendor = sdrstreamd::detect_vendor(vendor);

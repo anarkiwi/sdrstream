@@ -7,6 +7,7 @@
 #include <SoapySDR/Errors.hpp>
 #include <SoapySDR/Formats.hpp>
 #include <SoapySDR/Logger.hpp>
+#include <SoapySDR/Types.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -93,13 +94,20 @@ void soapy_log(const SoapySDRLogLevel level, const char *message) {
 
 } // namespace
 
-SoapyDriverTraits soapy_driver_traits(const std::string &driver_key) {
+SoapyDriverTraits soapy_driver_traits(const std::string &module) {
   static const std::map<std::string, SoapyDriverTraits> known = {
       {"uhd", {true, true, true}},
       {"sdrstream_sim", {true, true, true}},
   };
-  const auto it = known.find(driver_key);
+  const auto it = known.find(module);
   return it == known.end() ? SoapyDriverTraits{} : it->second;
+}
+
+std::string soapy_module(const std::string &driver_args,
+                         const std::string &driver_key) {
+  const auto args = SoapySDR::KwargsFromString(driver_args);
+  const auto it = args.find("driver");
+  return it == args.end() || it->second.empty() ? driver_key : it->second;
 }
 
 std::string soapy_format(v1::SampleFormat format) {
@@ -132,6 +140,7 @@ SoapyDevice::SoapyDevice(const v1::RadioOpen &open) : open_(open) {
   dev_ = SoapySDR::Device::make(open.driver_args());
   try {
     driver_ = dev_->getDriverKey();
+    module_ = soapy_module(open.driver_args(), driver_);
     if (open.format() != v1::FORMAT_UNSPECIFIED) {
       format_ = open.format();
     } else if (dev_->getNumChannels(SOAPY_SDR_RX) > 0) {
@@ -187,7 +196,7 @@ void SoapyDevice::check_channel(int dir, uint32_t channel) const {
 v1::Capabilities SoapyDevice::capabilities() {
   v1::Capabilities c;
   const bool hw_time = dev_->hasHardwareTime("");
-  const auto traits = soapy_driver_traits(driver_);
+  const auto traits = soapy_driver_traits(module_);
   c.set_hardware_time(hw_time);
   c.set_timed_streams(hw_time);
   c.set_timed_commands(hw_time && traits.timed_commands);

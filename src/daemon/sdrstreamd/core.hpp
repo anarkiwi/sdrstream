@@ -4,6 +4,7 @@
 #include "sdrstreamd/event_bus.hpp"
 #include "sdrstreamd/radio_manager.hpp"
 #include "sdrstreamd/scheduler.hpp"
+#include "sdrstreamd/socket_access.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +29,8 @@ struct CoreOptions {
   v1::VendorStatus vendor;
   // How often to log a status line; zero disables it.
   std::chrono::milliseconds status_interval{5000};
+  // Applied to the ipc:// endpoints data streams bind.
+  std::optional<SocketAccess> ipc_access;
 };
 
 class DataStream;
@@ -94,6 +98,9 @@ private:
                                       const v1::DriverAccess &cmd,
                                       const At &at);
   void close_radio(const std::shared_ptr<Radio> &radio);
+  // The device went away: publish RadioLost and close the radio.
+  void radio_lost(const std::shared_ptr<Radio> &radio,
+                  const std::string &reason);
   std::string radio_for(const v1::Request &req) const;
   v1::SetChannelsReply reopen(const std::shared_ptr<Radio> &radio,
                               const v1::SetChannels &cmd);

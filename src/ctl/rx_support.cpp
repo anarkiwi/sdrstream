@@ -1,8 +1,10 @@
 #include "rx_support.hpp"
 
+#include "options.hpp"
 #include "sdrstream/common/time.hpp"
 #include "sdrstream/wire/wire.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -110,16 +112,48 @@ std::string clock_text(double seconds) {
   return buf;
 }
 
+std::optional<uint64_t> parse_retry(const std::string &text) {
+  if (text == "forever") {
+    return std::nullopt;
+  }
+  return parse_uint(text);
+}
+
+RetryPolicy::RetryPolicy(std::optional<uint64_t> max_retries, double initial,
+                         double max_delay)
+    : max_retries_(max_retries), initial_(initial),
+      max_delay_(std::max(initial, max_delay)), delay_(initial) {}
+
+std::optional<double> RetryPolicy::next(double streamed) {
+  if (streamed >= max_delay_) {
+    failures_ = 0;
+    delay_ = initial_;
+  }
+  ++failures_;
+  if (max_retries_ && failures_ > *max_retries_) {
+    return std::nullopt;
+  }
+  const double d = delay_;
+  delay_ = std::min(delay_ * 2, max_delay_);
+  return d;
+}
+
 Progress::Progress(std::ostream &err, bool enabled,
                    std::optional<uint64_t> total,
                    std::chrono::milliseconds interval)
     : err_(err), enabled_(enabled), total_(total), interval_(interval),
       start_(std::chrono::steady_clock::now()), last_(start_) {}
 
+double Progress::rate(uint64_t since_first, double streaming) {
+  constexpr double kMinSeconds = 0.25;
+  return streaming >= kMinSeconds ? static_cast<double>(since_first) / streaming
+                                  : 0;
+}
+
 std::string Progress::line(uint64_t samples, uint64_t errors, uint64_t dropped,
-                           double elapsed, double streaming) const {
-  const double rate =
-      streaming > 0 ? static_cast<double>(samples) / streaming : 0;
+                           double elapsed,
+                           std::optional<double> rate_now) const {
+  const double rate = rate_now.value_or(0);
   std::string tail = clock_text(elapsed);
   std::string head = "rx: ";
   if (total_ && *total_ > 0) {
@@ -140,9 +174,13 @@ std::string Progress::line(uint64_t samples, uint64_t errors, uint64_t dropped,
   } else {
     head += si(static_cast<double>(samples)) + " samples";
   }
-  return head + " [" + tail + ", " + si(rate) + " samples/s, errors " +
+  const auto speed = rate_now ? si(rate) + " samples/s" : "waiting";
+  return head + " [" + tail + ", " + speed + ", errors " +
          std::to_string(errors) + ", dropped " +
-         si(static_cast<double>(dropped)) + "]";
+         si(static_cast<double>(dropped)) +
+         (reconnects_ > 0 ? ", reconnects " + std::to_string(reconnects_)
+                          : "") +
+         "]";
 }
 
 void Progress::draw(uint64_t samples, uint64_t errors, uint64_t dropped) {
@@ -152,14 +190,17 @@ void Progress::draw(uint64_t samples, uint64_t errors, uint64_t dropped) {
   };
   err_ << (drawn_ ? "\r" : "")
        << line(samples, errors, dropped, secs(start_),
-               first_ ? secs(*first_) : 0.0)
+               first_ ? std::optional<double>(
+                            rate(samples - first_samples_, secs(*first_)))
+                      : std::nullopt)
        << (drawn_ ? "\x1b[K" : "");
 }
 
 void Progress::update(uint64_t samples, uint64_t errors, uint64_t dropped) {
   const auto now = std::chrono::steady_clock::now();
-  if (!first_ && samples > 0) {
+  if (!first_ && samples > first_samples_) {
     first_ = now;
+    first_samples_ = samples;
   }
   if (!enabled_ || now - last_ < interval_) {
     return;
@@ -168,6 +209,17 @@ void Progress::update(uint64_t samples, uint64_t errors, uint64_t dropped) {
   draw(samples, errors, dropped);
   err_ << std::flush;
   drawn_ = true;
+}
+
+void Progress::log(const std::string &line) {
+  err_ << (drawn_ ? "\r\x1b[K" : "") << line << "\n" << std::flush;
+  drawn_ = false;
+}
+
+void Progress::reconnecting(uint64_t samples) {
+  ++reconnects_;
+  first_.reset();
+  first_samples_ = samples;
 }
 
 void Progress::finish(uint64_t samples, uint64_t errors, uint64_t dropped) {
@@ -316,8 +368,31 @@ bool Recorder::add(const ReadResult &r, std::span<void *const> buffers,
   }
   if (ok) {
     samples_ += n;
+    interrupted_ = false;
   }
   return ok;
+}
+
+void Recorder::interrupted(const std::string &why) {
+  if (sigmf_ && !interrupted_) {
+    sigmf::Annotation a;
+    a.sample_start = samples_;
+    a.label = "reconnect";
+    a.comment = why;
+    a.generator = kGenerator;
+    sigmf_->annotate(a);
+  }
+  next_offset_.reset();
+  first_ = true;
+  interrupted_ = true;
+}
+
+void Recorder::resume(int64_t time_offset_ns, std::optional<double> freq) {
+  o_.time_offset_ns = time_offset_ns;
+  if (freq) {
+    o_.freq = *freq;
+    o_.have_freq = true;
+  }
 }
 
 void Recorder::finish() {

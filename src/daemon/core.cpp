@@ -443,6 +443,18 @@ void Core::dispatch_open(const Ctx &ctx, const v1::Request &req, Done done) {
           n.set_radio_id(id);
           bus_.publish(std::move(n));
         });
+        rx->set_lost([this, weak = std::weak_ptr<Radio>(radio)](
+                         const std::string &reason) {
+          auto lost = weak.lock();
+          if (!lost) {
+            return;
+          }
+          lost->exec.post([this, weak, reason] {
+            if (auto r = weak.lock()) {
+              radio_lost(r, reason);
+            }
+          });
+        });
         v1::SetChannelsReply sc;
         for (const auto ch : rx->streamer().channels) {
           sc.add_channels(ch);
@@ -785,6 +797,20 @@ v1::DriverAccessReply Core::driver_access(const Ctx &ctx,
   return reply;
 }
 
+void Core::radio_lost(const std::shared_ptr<Radio> &radio,
+                      const std::string &reason) {
+  if (radios_.get(radio->id) != radio) {
+    return;
+  }
+  spdlog::warn("radio {} lost: {}", radio->id, reason);
+  v1::Notice n;
+  n.set_host_time_ns(host_now_ns());
+  n.set_radio_id(radio->id);
+  n.mutable_radio_lost()->set_reason(reason);
+  bus_.publish(std::move(n));
+  close_radio(radio);
+}
+
 void Core::close_radio(const std::shared_ptr<Radio> &radio) {
   scheduler_.cancel_if(
       [&](const Scheduler::Entry &e) { return e.radio_id == radio->id; },
@@ -948,8 +974,8 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   if (rtl) {
     stream = make_rtltcp(radio, cmd, chans.front());
   } else {
-    stream =
-        std::make_shared<RxStream>(cmd, chans, streamer.format, rx->offset());
+    stream = std::make_shared<RxStream>(cmd, chans, streamer.format,
+                                        rx->offset(), options_.ipc_access);
   }
   {
     std::lock_guard lock(m_);

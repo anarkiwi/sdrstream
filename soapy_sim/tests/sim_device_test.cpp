@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace sdrstream::sim;
@@ -796,6 +797,39 @@ TEST_F(SimDeviceTest, ToneOffsetSetsBasebandTone) {
   const auto r = read(s, 1);
   ASSERT_EQ(r.ret, 500);
   expectTone(r, 0, 0, 0, -250e3);
+}
+
+TEST(SimPresence, VanishesAndReturns) {
+  const auto file = std::filesystem::temp_directory_path() /
+                    ("sim-presence-" + std::to_string(::getpid()));
+  std::filesystem::remove(file);
+  const std::string args = "driver=sdrstream_sim,presence=" + file.string();
+  EXPECT_TRUE(SoapySDR::Device::enumerate(args).empty());
+  EXPECT_THROW(SoapySDR::Device::make(args), std::runtime_error);
+  EXPECT_THROW(SoapySDR::Device::make(args + ",vanish=maybe"), std::exception);
+  std::ofstream(file) << "";
+  EXPECT_EQ(SoapySDR::Device::enumerate(args).size(), 1u);
+  for (const auto *mode : {"error", "timeout"}) {
+    std::ofstream(file) << "";
+    auto *dev = SoapySDR::Device::make(args + ",vanish=" + mode);
+    dev->setSampleRate(SOAPY_SDR_RX, 0, kRate);
+    auto *s = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32, {0});
+    ASSERT_EQ(dev->activateStream(s), 0);
+    Samples buf(kMtu);
+    void *buffs[] = {buf.data()};
+    int flags = 0;
+    long long t = 0;
+    EXPECT_GT(dev->readStream(s, buffs, kMtu, flags, t, kTimeoutUs), 0);
+    std::filesystem::remove(file);
+    EXPECT_EQ(dev->readStream(s, buffs, kMtu, flags, t, 1000),
+              std::string(mode) == "error" ? SOAPY_SDR_CORRUPTION
+                                           : SOAPY_SDR_TIMEOUT);
+    std::ofstream(file) << "";
+    EXPECT_GT(dev->readStream(s, buffs, kMtu, flags, t, kTimeoutUs), 0);
+    dev->closeStream(s);
+    SoapySDR::Device::unmake(dev);
+  }
+  std::filesystem::remove(file);
 }
 
 } // namespace

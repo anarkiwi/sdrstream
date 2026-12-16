@@ -8,9 +8,12 @@
 #include <gtest/gtest.h>
 
 #include <csignal>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <grp.h>
 #include <sstream>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -204,9 +207,100 @@ TEST(Client, Unreachable) {
                sdrstream::RpcError);
   EXPECT_THROW(client.enumerate({}, std::chrono::milliseconds(200)),
                sdrstream::RpcError);
+  try {
+    client.status(std::chrono::milliseconds(200));
+  } catch (const sdrstream::RpcError &e) {
+    EXPECT_EQ(e.code(), static_cast<int>(grpc::StatusCode::UNAVAILABLE));
+    EXPECT_EQ(std::string(e.what()).rfind("UNAVAILABLE: ", 0), 0u) << e.what();
+  }
   auto session = client.session();
   const auto r = session->send(R("list_pending: {}")).get();
   EXPECT_EQ(r.error().code(), v1::Error::CANCELLED);
+  // The session's reply carries the real failure, not a generic one.
+  EXPECT_EQ(r.error().message().rfind("session ended: UNAVAILABLE: ", 0), 0u)
+      << r.error().message();
+  EXPECT_NE(r.error().message().find("No such file"), std::string::npos)
+      << r.error().message();
+  EXPECT_TRUE(session->closed());
+  const auto again = session->send(R("list_pending: {}")).get();
+  EXPECT_EQ(again.error().message(), r.error().message());
+}
+
+// Run sdrstreamctl in a child process as another user (nobody) when root,
+// else as this user; returns its exit status and stderr.
+std::pair<int, std::string> ctl_as_other(const std::vector<std::string> &args,
+                                         const fs::path &err_file) {
+  std::vector<const char *> argv{SDRSTREAMCTL_BIN};
+  for (const auto &a : args) {
+    argv.push_back(a.c_str());
+  }
+  argv.push_back(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const int fd = open(err_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    dup2(fd, STDERR_FILENO);
+    const int null = open("/dev/null", O_WRONLY);
+    dup2(null, STDOUT_FILENO);
+    if (geteuid() == 0 && (setgroups(0, nullptr) != 0 || setgid(65534) != 0 ||
+                           setuid(65534) != 0)) {
+      _exit(126);
+    }
+    execv(SDRSTREAMCTL_BIN, const_cast<char *const *>(argv.data()));
+    _exit(127);
+  }
+  int status = 0;
+  waitpid(pid, &status, 0);
+  std::ifstream in(err_file);
+  std::stringstream err;
+  err << in.rdbuf();
+  return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, err.str()};
+}
+
+TEST(Server, UnixSocketAccess) {
+  const auto dir = temp_dir("access");
+  fs::permissions(dir, fs::perms(0755));
+  const auto sock = dir / "run/sdrstream.sock";
+  sdrstreamd::ServerOptions o;
+  o.unix_sockets = {sock.string()};
+  o.unix_mode = 0666;
+  o.unix_group = getgid();
+  o.core.status_interval = std::chrono::milliseconds(0);
+  sdrstreamd::Server server(std::move(o));
+  server.start();
+  struct stat st{};
+  ASSERT_EQ(stat(sock.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISSOCK(st.st_mode));
+  EXPECT_EQ(st.st_mode & 07777, 0666u);
+  EXPECT_EQ(st.st_gid, getgid());
+  ASSERT_EQ(stat((dir / "run").c_str(), &st), 0);
+  EXPECT_EQ(st.st_mode & 07777, 0755u);
+
+  const std::vector<std::string> args{"-s", "unix:" + sock.string(), "status"};
+  auto [status, err] = ctl_as_other(args, dir / "allowed.err");
+  EXPECT_EQ(status, 0) << err;
+  // Samples come over an ipc:// endpoint beside the socket, with its mode.
+  std::tie(status, err) =
+      ctl_as_other({"-s", "unix:" + sock.string(), "rx", "--driver-args",
+                    "driver=sdrstream_sim,serial=access", "--rate", "1M",
+                    "--nsamples", "100000", "--timeout", "5", "-o", "-", "-q"},
+                   dir / "rx.err");
+  EXPECT_EQ(status, 0) << err;
+
+  // Root owns the socket in the denied case and the client runs as nobody;
+  // otherwise this user is the owner and only mode 0 keeps it out.
+  const mode_t denied = geteuid() == 0 ? 0660 : 0;
+  sdrstreamd::set_unix_socket_access(sock.string(), denied, std::nullopt);
+  std::tie(status, err) = ctl_as_other(args, dir / "denied.err");
+  EXPECT_EQ(status, 1);
+  EXPECT_NE(err.find("UNAVAILABLE: "), std::string::npos) << err;
+  EXPECT_NE(err.find("Permission denied"), std::string::npos) << err;
+  std::tie(status, err) = ctl_as_other(
+      {"-s", "unix:" + sock.string(), "pending", "list"}, dir / "session.err");
+  EXPECT_EQ(status, 1);
+  EXPECT_NE(err.find("session ended: UNAVAILABLE: "), std::string::npos) << err;
+  EXPECT_NE(err.find("Permission denied"), std::string::npos) << err;
+  server.shutdown();
+  fs::remove_all(dir);
 }
 
 TEST(Server, BadAddress) {
@@ -258,7 +352,21 @@ TEST_F(E2E, CtlInProcess) {
 
   r = ctl({"-s", "unix:/nonexistent.sock", "status"});
   EXPECT_EQ(r.status, 1);
-  EXPECT_NE(r.err.find("error: unix:/nonexistent.sock"), std::string::npos);
+  EXPECT_NE(r.err.find("error: unix:/nonexistent.sock: UNAVAILABLE: "),
+            std::string::npos)
+      << r.err;
+  r = ctl({"-s", "unix:/nonexistent.sock", "pending", "list"});
+  EXPECT_EQ(r.status, 1);
+  EXPECT_NE(r.err.find("error: CANCELLED: session ended: UNAVAILABLE: "),
+            std::string::npos)
+      << r.err;
+
+  r = ctl({"-s", tcp_, "devices", "--backend", "soapy", "--filter",
+           "driver=sdrstream_sim,serial=ctl"});
+  EXPECT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.out.find("serial: ctl"), std::string::npos);
+  r = ctl({"-s", tcp_, "devices", "--backend", "usrp"});
+  EXPECT_EQ(r.status, 2);
 
   r = ctl({"bogus"});
   EXPECT_NE(r.status, 0);
@@ -345,9 +453,10 @@ TEST(Daemon, ServesAndStopsOnSignal) {
   ASSERT_GE(pid, 0);
   if (pid == 0) {
     const std::string vendor = (dir / "vendor").string();
+    const std::string gid = std::to_string(getgid());
     execl(SDRSTREAMD_BIN, SDRSTREAMD_BIN, "--unix", sock.c_str(), "--vendor",
           vendor.c_str(), "--status-interval", "0.02", "--log-level", "debug",
-          nullptr);
+          "--unix-mode", "0640", "--unix-group", gid.c_str(), nullptr);
     _exit(127);
   }
   Client client("unix:" + sock);
@@ -366,6 +475,9 @@ TEST(Daemon, ServesAndStopsOnSignal) {
             (dir / "vendor/uhd/images").string());
   ASSERT_EQ(st.listen_size(), 1);
   EXPECT_EQ(st.listen(0), "unix:" + sock);
+  struct stat sst{};
+  ASSERT_EQ(stat(sock.c_str(), &sst), 0);
+  EXPECT_EQ(sst.st_mode & 07777, 0640u);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   kill(pid, SIGTERM);
   int status = 0;
@@ -376,6 +488,10 @@ TEST(Daemon, ServesAndStopsOnSignal) {
 
   const std::string bin = SDRSTREAMD_BIN;
   EXPECT_EQ(shell(bin + " --log-level loud 2>/dev/null").first, 2);
+  EXPECT_EQ(shell(bin + " --unix-mode 0999 2>/dev/null").first, 2);
+  EXPECT_EQ(
+      shell(bin + " --unix-group sdrstream-no-such-group 2>/dev/null").first,
+      2);
   EXPECT_EQ(shell(bin + " --listen 256.0.0.1:1 2>/dev/null").first, 1);
   fs::remove_all(dir);
 }

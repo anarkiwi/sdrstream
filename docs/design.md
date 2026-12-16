@@ -49,7 +49,8 @@ All backends implement one `Device` interface and report `Capabilities`.
 The Soapy API reports hardware time, sensors, GPIO banks and register
 interfaces, but not whether a module honours command time, chained bursts or
 orders a time read behind earlier commands. Those come from a table keyed by
-the module's driver key:
+the module: the `driver=` key of the radio's `driver_args`, else the
+device's driver key (SoapyUHD reports the USRP type there, e.g. `b200`):
 
 | capability | from |
 |---|---|
@@ -60,7 +61,7 @@ the module's driver key:
 | `registers`, `gpio`, `sensors` | the module lists any |
 | `pps`, `property_tree` | no (UHD backend) |
 
-| driver key | timed commands | chained bursts | device barrier |
+| module | timed commands | chained bursts | device barrier |
 |---|---|---|---|
 | `uhd` | yes | yes | yes |
 | `sdrstream_sim` | yes | yes | yes |
@@ -138,6 +139,19 @@ What was found is reported in `Status.vendor` and a `VendorStatus` notice.
 The API is [`proto/sdrstream/v1/sdrstream.proto`](../proto/sdrstream/v1/sdrstream.proto).
 The server listens on TCP and on a Unix domain socket; a client on the same
 host uses the socket, and `ipc://` data endpoints, to avoid TCP entirely.
+
+The socket, and every `ipc://` data endpoint the server binds, is mode
+`--unix-mode` (octal, default `0660`) and, with `--unix-group NAME|GID`,
+owned by that group; a directory the server creates for the socket is
+reachable by the same classes. Connecting needs write permission
+on the socket, so a server running as root in a container admits other host
+users with `--unix-mode 0666`, or with `--unix-group` naming a group they
+belong to (by gid, when the container has no such group name).
+
+A session that cannot be established or breaks (connection refused,
+permission denied, server gone) resolves every outstanding request with a
+`CANCELLED` reply whose message carries the gRPC status, e.g.
+`session ended: UNAVAILABLE: ... Permission denied`.
 
 `Session` is a bidirectional stream. The client sends `Request{id, at, tags,
 cmd}`; the server sends `Event`s: a `Reply` for each request id, and
@@ -344,7 +358,7 @@ so they are released however the command ends.
 |---|---|
 | `rx` | open, stream and record: SigMF, raw file or stdout |
 | `tx` | open and transmit from SigMF, raw file or stdin |
-| `devices [--filter ARGS]` | enumerate |
+| `devices [--backend soapy\|uhd] [--filter ARGS]` | enumerate |
 | `radio open\|configure [-c FILE] [overrides]` | open or change a radio |
 | `radio close\|info -r ID` | |
 | `tune -r ID FREQ [--channel N] [--at WHEN]` | |
@@ -356,7 +370,8 @@ so they are released however the command ends.
 | `setting\|property\|register\|gpio\|sensor get\|set\|list\|exists -r ID` | driver access |
 | `status`, `events`, `call FILE` | state, notices, raw Requests |
 
-Overrides: `-r/--radio`, `--driver-args`, `--host-format`, `--freq`,
+Overrides: `-r/--radio`, `--backend soapy|uhd`, `--driver-args`,
+`--host-format`, `--freq`,
 `--rate`, `--gain`, `--bandwidth`, `--antenna`, `--setting key=value`, and
 `--channel` (`--channels` for `rx`) choosing the channels they apply to.
 Numbers take SI suffixes (`1090M`, `2.4M`, `100k`). `--at` is `+SECONDS`
@@ -366,7 +381,9 @@ Numbers take SI suffixes (`1090M`, `2.4M`, `100k`). `--at` is `+SECONDS`
 `rx` flags: `--format cf32|cs16|cs8|cu8`, `-o BASE|-` (`--raw` for a raw
 file), `--duration SECONDS` or `--nsamples N`, `--start-at +SECONDS|EPOCH`,
 `--data ENDPOINT`, `--socket push|pub`, `--tags/--no-tags`,
-`--description`, `--author`, `-q`. It opens the radio, creates a tagged
+`--description`, `--author`, `-q`, `--stall-timeout SECONDS` (default 10),
+`--retry N|forever` (default 0), `--retry-delay SECONDS` (default 1),
+`--retry-max-delay SECONDS` (default 30). It opens the radio, creates a tagged
 ZeroMQ PUSH stream and reads it with `libsdrstream-client`. With
 `--start-at` the radio opens with `rx_mode: MANUAL` and a `StreamCommand`
 (`NUM_SAMPS_AND_DONE` for a known length) starts it, device timed where the
@@ -374,9 +391,33 @@ radio has timed streams, else host scheduled. The data endpoint is
 `ipc://` beside the server's socket for a `unix:` server, else
 `tcp://*:0` reached at the server's host; `--data tcp://HOST:PORT` binds
 `tcp://*:PORT` on the server and connects to `HOST:PORT`. A progress line on
-stderr shows samples, rate, errors, drops, elapsed and remaining time. When
+stderr shows samples, rate, errors, drops, elapsed and remaining time; the
+rate counts from the first sample received, and reads `waiting` before it
+(e.g. until a timed start). When
 the reader of `-o -` exits, or on Ctrl-C, `rx` finishes the recording and
 exits 0.
+
+An attempt fails when the server cannot be reached or the session ends,
+the radio cannot be opened or its stream made or started, the server
+reports the radio lost, or no samples arrive for `--stall-timeout` while
+streaming. Without `--retry` that ends `rx` with status 1. With it, `rx`
+logs the failure (`rx: attempt N failed: ...; retrying in D s`), even with
+`-q`, waits, and starts a new attempt: a new session, the radio reopened,
+the stream recreated, keeping the output open. The delay starts at
+`--retry-delay` and doubles up to `--retry-max-delay`; an attempt that
+streamed for `--retry-max-delay` resets it and the count of `--retry N`
+failures in a row. Errors the server reports as `INVALID_ARGUMENT` or
+`UNSUPPORTED`, and command line and config errors, are not retried. A timed
+start applies until samples have been written; later attempts start at
+once. `--nsamples` and `--duration` count samples written across attempts.
+SigMF output gets a `reconnect` annotation, its comment the error, and a
+new capture segment where samples resume; raw output simply continues. The
+progress line counts reconnects and shows `waiting` until samples flow.
+
+The server takes a radio as lost after repeated hard read errors (the
+device unplugged or powered off): it sends `RadioLost`, deletes the radio's
+streams and closes it, so clients see the failure at once rather than a
+stall.
 
 SigMF: `rx` writes `BASE.sigmf-data` and `BASE.sigmf-meta`:
 
@@ -417,7 +458,8 @@ On the decoding host, with the config above as `adsb.yaml`:
 
 ```bash
 docker run --rm -i -v "$PWD/adsb.yaml:/adsb.yaml:ro" sdrstreamctl \
-    rx -s radio-host:50051 -c /adsb.yaml --format cu8 --data tcp://radio-host:5600 -o - -q \
+    rx -s radio-host:50051 -c /adsb.yaml --format cu8 --data tcp://radio-host:5600 \
+    --retry forever -o - -q \
   | dump1090 --ifile - --iformat UC8 --lat "$LAT" --lon "$LON" --write-json /dev/shm
 ```
 
@@ -426,6 +468,12 @@ PUSH stream at CU8 on `tcp://*:5600`, connects to it and writes the samples
 to stdout. When dump1090 exits, the pipe closes, `rx` exits 0, the session
 ends and the radio and stream are released. Gain is adjusted from another
 shell with `sdrstreamctl radio configure -r adsb --gain 40`.
+
+With `--retry forever` the radio host may come and go (power, network, the
+radio unplugged): `rx` keeps stdout open, logs each failure, and every
+`--retry-delay` (doubling to `--retry-max-delay`) reconnects, reopens the
+radio and resumes writing samples. dump1090 sees only a pause in its input,
+so it needs no wrapper of its own.
 
 On the radio's own host, with `/run/sdrstream` shared with the server
 container, control uses the Unix socket and samples an `ipc://` endpoint:
@@ -437,7 +485,8 @@ sdrstreamctl rx -s unix:/run/sdrstream/sdrstream.sock -c adsb.yaml --format cu8 
 
 The `dump1090` test stage runs both against `soapy_sim` with
 `signal=adsb`, which transmits DF17 identification and airborne position
-squitters, and checks the aircraft in `aircraft.json`.
+squitters, and checks the aircraft in `aircraft.json`; it also restarts the
+server under `rx --retry forever | dump1090` and checks decoding resumes.
 
 ### Recording to SigMF
 
@@ -517,6 +566,7 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 | `sdrstreamctl` | client runtime |
 | `grcompat` | GNU Radio ZeroMQ and gr-osmosdr rtl_tcp compatibility tests |
 | `dump1090` | dump1090 decoding `sdrstreamctl rx` from the simulated radio |
+| `hwcheck` | `sdrstreamctl`, `sdrstream-zmqtool` and the hardware tests |
 
 ## Testing
 
@@ -527,6 +577,12 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
   barriers, driver access and restore, session cleanup, the synchronized
   two-channel start.
+- `soapy_sim` device args: `serial`, `rx_channels`, `tx_channels`,
+  `signal=adsb`, and `presence=PATH`: the device exists only while `PATH`
+  does; while it is missing, enumeration and opening fail and reads fail
+  (`vanish=error`, the default) or time out (`vanish=timeout`). The `rx`
+  retry tests use it for a radio that disappears and returns, and restart
+  the server under a running `rx`.
 - The UHD backend against a fake `UsrpOps`: a two-channel radio with a
   device clock, command time, timed and chained stream commands, packet
   metadata and errors, and a property tree, including the synchronized
@@ -535,3 +591,18 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   tags, sdrstream decoding a GNU Radio ZeroMQ sink, gr-osmosdr's rtl_tcp
   source, dump1090 reading from `sdrstreamctl rx`.
 - Coverage above 85% (gcovr); clang-format LLVM.
+- Hardware: `tools/hw-check.sh` runs `tests/hardware` against an attached
+  radio, per backend: enumeration, SigMF capture with no errors or drops
+  and non-zero signal, device-timed start, chained timed bursts
+  (`NUM_SAMPS_AND_MORE` then `NUM_SAMPS_AND_DONE`) arriving as one
+  contiguous burst at the requested time followed by a queued untimed
+  burst, a device barrier returning before a timed start, UHD property
+  access, rtl_tcp header, rate and retune, and `rx | dump1090` without
+  drops. Not run in CI. The tests take `SDRSTREAM_HW_ARGS` (device args;
+  unset skips them), `SDRSTREAM_HW_BACKENDS` (default `uhd,soapy`),
+  `SDRSTREAM_HW_SOAPY_ARGS` (default `driver=uhd,` and the device args),
+  `SDRSTREAM_HW_FREQ`, `SDRSTREAM_HW_GAIN`, `SDRSTREAM_HW_RATE`,
+  `SDRSTREAM_HW_HOST` (the server's address for data) and
+  `SDRSTREAM_SERVER`. A timed burst's first `rx_time` may trail the
+  requested time by the radio's receive DSP latency; the check allows 64
+  samples and 5 us.

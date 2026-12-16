@@ -1,6 +1,7 @@
 #include "commands.hpp"
 
 #include "ctl.hpp"
+#include "options.hpp"
 
 #include <mutex>
 #include <ostream>
@@ -10,12 +11,17 @@ namespace sdrstream::ctl {
 void add_devices(CLI::App &app, Context &ctx) {
   auto *cmd = app.add_subcommand("devices", "List devices the server sees");
   auto filter = std::make_shared<std::string>();
+  auto backend = std::make_shared<std::string>();
   cmd->add_option("--filter", *filter,
                   "Driver args filter, e.g. driver=rtlsdr");
-  cmd->callback([&ctx, filter] {
-    ctx.action = [&ctx, filter] {
+  cmd->add_option("--backend", *backend, "Only this backend: soapy or uhd");
+  cmd->callback([&ctx, filter, backend] {
+    ctx.action = [&ctx, filter, backend] {
       v1::EnumerateRequest req;
       req.set_filter(*filter);
+      if (!backend->empty()) {
+        req.set_backend(parse_backend(*backend));
+      }
       print_yaml(ctx.out, ctx.connect()->enumerate(req));
       return 0;
     };

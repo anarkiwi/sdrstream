@@ -126,8 +126,9 @@ COPY pyproject.toml ./
 COPY tools tools
 COPY tests/grcompat tests/grcompat
 COPY tests/rtltcp_interop tests/rtltcp_interop
-RUN black --check tests/grcompat tests/rtltcp_interop tools \
-    && pylint tests/grcompat tests/rtltcp_interop tools \
+COPY tests/hardware tests/hardware
+RUN black --check tests/grcompat tests/rtltcp_interop tests/hardware tools \
+    && pylint tests/grcompat tests/rtltcp_interop tests/hardware tools \
     && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider
 
 FROM alpine:${ALPINE_VERSION} AS dump1090-deps
@@ -163,7 +164,7 @@ RUN black --check tests/dump1090 \
 
 FROM alpine:${ALPINE_VERSION} AS sdrstream
 COPY --from=build /out/server.deps /tmp/deps
-RUN apk add --no-cache python3 $(cat /tmp/deps) && rm /tmp/deps
+RUN apk add --no-cache python3 py3-requests $(cat /tmp/deps) && rm /tmp/deps
 COPY --from=build /out/server/ /
 RUN mkdir -p /run/sdrstream /vendor
 ENV SDRSTREAM_VENDOR=/vendor
@@ -176,3 +177,13 @@ COPY --from=build /out/ctl.deps /tmp/deps
 RUN apk add --no-cache $(cat /tmp/deps) && rm /tmp/deps
 COPY --from=build /out/ctl/ /
 ENTRYPOINT ["/usr/bin/sdrstreamctl"]
+
+FROM sdrstreamctl AS hwcheck
+RUN apk add --no-cache dump1090 py3-numpy py3-pytest py3-yaml python3
+ENV OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2
+WORKDIR /src/sdrstream
+COPY pyproject.toml ./
+COPY tests/hardware tests/hardware
+ENTRYPOINT ["python3", "-m", "pytest", "-p", "no:cacheprovider", "tests/hardware"]

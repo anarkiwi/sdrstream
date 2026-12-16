@@ -17,6 +17,8 @@ namespace sdrstream::ctl {
 double parse_number(const std::string &text);
 // cf32, cs16, cs8 or cu8, any case.
 v1::SampleFormat parse_format(const std::string &text);
+// soapy or uhd, any case.
+v1::Backend parse_backend(const std::string &text);
 // rx or tx, any case.
 v1::Direction parse_direction(const std::string &text);
 // An unsigned integer, decimal or 0x hex.
@@ -38,6 +40,7 @@ v1::Value parse_value(const std::string &text, const std::string &type);
 struct RadioOptions {
   std::string config;
   std::string radio_id;
+  std::string backend;
   std::string driver_args;
   std::string format; // host format
   std::string freq;

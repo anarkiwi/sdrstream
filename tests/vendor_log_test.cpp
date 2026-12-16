@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -118,6 +119,50 @@ TEST(UnixSocket, Prepare) {
   EXPECT_FALSE(fs::exists(path));
   std::ofstream(dir / "file") << "x";
   EXPECT_THROW(sdrstreamd::prepare_unix_socket((dir / "file").string()),
+               std::runtime_error);
+  fs::remove_all(dir);
+}
+
+mode_t mode_of(const fs::path &p) {
+  struct stat st{};
+  EXPECT_EQ(stat(p.c_str(), &st), 0) << p;
+  return st.st_mode & 07777;
+}
+
+TEST(UnixSocket, Access) {
+  EXPECT_EQ(sdrstreamd::parse_unix_mode("0666"), 0666u);
+  EXPECT_EQ(sdrstreamd::parse_unix_mode("660"), 0660u);
+  EXPECT_EQ(sdrstreamd::parse_unix_mode("02770"), 02770u);
+  for (const char *bad : {"", "8", "rw", "0x1ff", "-660", "17777"}) {
+    EXPECT_THROW(sdrstreamd::parse_unix_mode(bad), std::invalid_argument)
+        << bad;
+  }
+  EXPECT_EQ(sdrstreamd::parse_unix_group("1234"), 1234u);
+  EXPECT_EQ(sdrstreamd::parse_unix_group("root"), 0u);
+  EXPECT_THROW(sdrstreamd::parse_unix_group("sdrstream-no-such-group"),
+               std::invalid_argument);
+  EXPECT_THROW(sdrstreamd::parse_unix_group(""), std::invalid_argument);
+  EXPECT_EQ(sdrstreamd::unix_dir_mode(0600), 0700u);
+  EXPECT_EQ(sdrstreamd::unix_dir_mode(0660), 0750u);
+  EXPECT_EQ(sdrstreamd::unix_dir_mode(0666), 0755u);
+  EXPECT_EQ(sdrstreamd::unix_dir_mode(0606), 0705u);
+  EXPECT_EQ(sdrstreamd::ipc_path("ipc:///run/s/x.ipc"), "/run/s/x.ipc");
+  EXPECT_EQ(sdrstreamd::ipc_path("tcp://*:5600"), "");
+
+  const auto dir = temp_dir("sockmode");
+  const auto path = (dir / "a/b/s.sock").string();
+  sdrstreamd::prepare_unix_socket(path, 0660, getgid());
+  EXPECT_EQ(mode_of(dir / "a"), 0750u);
+  EXPECT_EQ(mode_of(dir / "a/b"), 0750u);
+  // Directories that already exist are left alone.
+  fs::permissions(dir / "a/b", fs::perms(0711));
+  sdrstreamd::prepare_unix_socket(path, 0666, std::nullopt);
+  EXPECT_EQ(mode_of(dir / "a/b"), 0711u);
+  EXPECT_THROW(sdrstreamd::set_unix_socket_access(
+                   (dir / "missing.sock").string(), 0660, std::nullopt),
+               std::runtime_error);
+  EXPECT_THROW(sdrstreamd::set_unix_socket_access(
+                   (dir / "missing.sock").string(), 0660, getgid()),
                std::runtime_error);
   fs::remove_all(dir);
 }

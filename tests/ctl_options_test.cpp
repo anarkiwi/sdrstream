@@ -59,6 +59,9 @@ TEST(CtlParse, Enums) {
   EXPECT_EQ(ctl::parse_direction("TX"), v1::TX);
   EXPECT_EQ(ctl::parse_direction("rx"), v1::RX);
   EXPECT_THROW(ctl::parse_direction("both"), UsageError);
+  EXPECT_EQ(ctl::parse_backend("UHD"), v1::UHD);
+  EXPECT_EQ(ctl::parse_backend("soapy"), v1::SOAPY);
+  EXPECT_THROW(ctl::parse_backend("rtl"), UsageError);
 }
 
 TEST(CtlParse, Timing) {
@@ -112,6 +115,12 @@ TEST(CtlRadioConfig, ConfigAndOverrides) {
   o.config = cfg.string();
   auto open = ctl::load_radio(o);
   EXPECT_EQ(open.radio_id(), "adsb");
+  EXPECT_EQ(open.backend(), v1::BACKEND_UNSPECIFIED);
+  o.backend = "uhd";
+  EXPECT_EQ(ctl::load_radio(o).backend(), v1::UHD);
+  o.backend = "usrp";
+  EXPECT_THROW(ctl::load_radio(o), UsageError);
+  o.backend.clear();
   ASSERT_EQ(open.channels_size(), 2);
   EXPECT_EQ(ctl::radio_channels(open, o), std::vector<uint32_t>{0});
 
@@ -287,23 +296,86 @@ TEST(CtlProgress, Line) {
 
   std::ostringstream err;
   ctl::Progress p(err, true, 2400000, std::chrono::milliseconds(0));
-  EXPECT_EQ(p.line(1200000, 1, 3, 1.5, 0.5),
+  EXPECT_EQ(p.line(1200000, 1, 3, 1.5, 2.4e6),
             "rx:  50%|##########          | 1.20M/2.40M samples "
             "[00:01<00:00, 2.40M samples/s, errors 1, dropped 3]");
   ctl::Progress open(err, true, std::nullopt);
-  EXPECT_EQ(open.line(5000, 0, 0, 65, 0),
+  EXPECT_EQ(open.line(5000, 0, 0, 65, 0.0),
             "rx: 5.00k samples [01:05, 0 samples/s, errors 0, dropped 0]");
+  EXPECT_EQ(open.line(0, 0, 0, 3, std::nullopt),
+            "rx: 0 samples [00:03, waiting, errors 0, dropped 0]");
+  EXPECT_EQ(p.line(0, 0, 0, 3, std::nullopt),
+            "rx:   0%|                    | 0/2.40M samples "
+            "[00:03<00:00, waiting, errors 0, dropped 0]");
+  // The rate counts from the first read, not from the start: a burst
+  // arriving after a timed start is not divided by a near-zero interval.
+  EXPECT_EQ(ctl::Progress::rate(0, 0.0), 0.0);
+  EXPECT_EQ(ctl::Progress::rate(16384, 0.0), 0.0);
+  EXPECT_EQ(ctl::Progress::rate(16384, 1e-6), 0.0);
+  EXPECT_EQ(ctl::Progress::rate(2000000, 1.0), 2e6);
+  p.update(0, 0, 0);
+  EXPECT_NE(err.str().find("waiting"), std::string::npos);
   p.update(100, 0, 0);
   p.finish(200, 0, 0);
   EXPECT_EQ(err.str().front(), 'r');
   EXPECT_NE(err.str().find("\rrx: "), std::string::npos);
   EXPECT_EQ(err.str().back(), '\n');
+  // The first read does not count toward the rate.
+  EXPECT_NE(err.str().find(", 0 samples/s"), std::string::npos);
 
   std::ostringstream quiet;
   ctl::Progress q(quiet, false, 10, std::chrono::milliseconds(0));
   q.update(1, 0, 0);
   q.finish(1, 0, 0);
   EXPECT_TRUE(quiet.str().empty());
+}
+
+TEST(CtlRetry, Policy) {
+  EXPECT_EQ(ctl::parse_retry("forever"), std::nullopt);
+  EXPECT_EQ(ctl::parse_retry("3"), 3u);
+  EXPECT_THROW(ctl::parse_retry("often"), UsageError);
+
+  ctl::RetryPolicy none(0, 1, 30);
+  EXPECT_EQ(none.next(0), std::nullopt);
+
+  ctl::RetryPolicy two(2, 1, 4);
+  EXPECT_EQ(two.next(0), 1.0);
+  EXPECT_EQ(two.next(0), 2.0);
+  EXPECT_EQ(two.next(0), std::nullopt);
+  EXPECT_EQ(two.failures(), 3u);
+  // Streaming for the longest delay resets the count and the delay.
+  EXPECT_EQ(two.next(4), 1.0);
+  EXPECT_EQ(two.failures(), 1u);
+
+  ctl::RetryPolicy forever(std::nullopt, 1, 30);
+  std::vector<double> delays;
+  for (int i = 0; i < 8; ++i) {
+    delays.push_back(*forever.next(1));
+  }
+  EXPECT_EQ(delays, (std::vector<double>{1, 2, 4, 8, 16, 30, 30, 30}));
+  // A longest delay below the first is raised to it.
+  ctl::RetryPolicy flat(std::nullopt, 5, 1);
+  EXPECT_EQ(flat.next(0), 5.0);
+  EXPECT_EQ(flat.next(0), 5.0);
+}
+
+TEST(CtlProgress, Reconnects) {
+  std::ostringstream err;
+  ctl::Progress p(err, true, std::nullopt, std::chrono::milliseconds(0));
+  p.update(100, 0, 0);
+  p.log("rx: attempt 1 failed: x; retrying in 1 s");
+  p.reconnecting(100);
+  EXPECT_EQ(p.line(100, 0, 0, 1, std::nullopt),
+            "rx: 100 samples [00:01, waiting, errors 0, dropped 0, "
+            "reconnects 1]");
+  p.update(100, 0, 0);
+  EXPECT_NE(err.str().find("\r\x1b[Krx: attempt 1 failed: x; retrying in "
+                           "1 s\nrx: 100 samples [00:00, waiting"),
+            std::string::npos)
+      << err.str();
+  ctl::Progress quiet(err, false, std::nullopt);
+  quiet.log("shown");
+  EXPECT_NE(err.str().find("shown\n"), std::string::npos);
 }
 
 class RecorderTest : public ::testing::Test {
@@ -399,6 +471,39 @@ TEST_F(RecorderTest, SigmfCapturesAndAnnotations) {
   ASSERT_EQ(r.read(back.data(), 310), 310u);
   EXPECT_EQ(back[2 * 100], 0);
   EXPECT_EQ(back[2 * 249 + 1], 99);
+}
+
+TEST_F(RecorderTest, InterruptedStartsANewSegment) {
+  ctl::RecorderOptions o;
+  o.output = (dir_ / "resume").string();
+  o.format = v1::CS16;
+  o.rate = 1e6;
+  o.freq = 100e6;
+  o.have_freq = true;
+  std::ostringstream out;
+  ctl::Recorder rec(o, out);
+  std::vector<int16_t> buf(2 * 100);
+  void *ptrs[] = {buf.data()};
+  EXPECT_TRUE(rec.add(read(0, 100, kT), ptrs, 100));
+  EXPECT_TRUE(rec.add(read(100, 100, kT + 100000), ptrs, 100));
+  rec.interrupted("session ended: UNAVAILABLE: gone");
+  rec.interrupted("radio open: CANCELLED: still gone");
+  rec.resume(5000, 101e6);
+  // A new stream counts offsets from 0 again: no drop, and a capture with
+  // the new frequency and time offset even though the time follows on.
+  EXPECT_TRUE(rec.add(read(0, 100, kT + 200000), ptrs, 100));
+  EXPECT_EQ(rec.dropped(), 0u);
+  rec.finish();
+  sdrstream::sigmf::Reader r(dir_ / "resume");
+  const auto &m = r.metadata();
+  ASSERT_EQ(m.captures.size(), 2u);
+  EXPECT_EQ(m.captures[1].sample_start, 200u);
+  EXPECT_EQ(m.captures[1].frequency, 101e6);
+  EXPECT_EQ(m.captures[1].datetime_ns, kT + 205000);
+  ASSERT_EQ(m.annotations.size(), 1u);
+  EXPECT_EQ(m.annotations[0].label, "reconnect");
+  EXPECT_EQ(m.annotations[0].sample_start, 200u);
+  EXPECT_EQ(m.annotations[0].comment, "session ended: UNAVAILABLE: gone");
 }
 
 TEST_F(RecorderTest, UntimedStartsAtHostTime) {

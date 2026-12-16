@@ -99,14 +99,43 @@ protected:
            ("sdrstream-ctl-" + name_ + "-" + std::to_string(getpid()));
     fs::remove_all(dir_);
     fs::create_directories(dir_);
-    sdrstreamd::ServerOptions o;
-    o.listen = {"127.0.0.1:0"};
-    o.unix_sockets = {(dir_ / "run/sdrstream.sock").string()};
-    o.core.status_interval = std::chrono::milliseconds(0);
-    server_ = std::make_unique<sdrstreamd::Server>(std::move(o));
-    server_->start();
+    server_ = start_server(dir_ / "run/sdrstream.sock");
     tcp_ = server_->addresses()[0];
     unix_ = server_->addresses()[1];
+  }
+
+  static std::unique_ptr<sdrstreamd::Server>
+  start_server(const fs::path &socket) {
+    sdrstreamd::ServerOptions o;
+    o.listen = {"127.0.0.1:0"};
+    o.unix_sockets = {socket.string()};
+    o.core.status_interval = std::chrono::milliseconds(0);
+    auto server = std::make_unique<sdrstreamd::Server>(std::move(o));
+    server->start();
+    return server;
+  }
+
+  // Wait until a file has at least size bytes.
+  static bool wait_size(const fs::path &p, uintmax_t size) {
+    for (int i = 0; i < 1000; ++i) {
+      std::error_code ec;
+      if (fs::file_size(p, ec) >= size && !ec) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+
+  // Labels and comments of a recording's annotations.
+  static std::vector<std::pair<std::string, std::string>>
+  annotations(const fs::path &base) {
+    sigmf::Reader rec(base);
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto &a : rec.metadata().annotations) {
+      out.emplace_back(a.label, a.comment);
+    }
+    return out;
   }
   void TearDown() override {
     server_.reset();
@@ -145,8 +174,9 @@ protected:
 };
 
 TEST_F(CtlTest, RadioLifecycle) {
-  auto r = ctl({"-s", unix_, "radio", "open", "-r", "r1", "--driver-args",
-                sim_args(), "--freq", "100M", "--rate", "1M", "--gain", "10"});
+  auto r = ctl({"-s", unix_, "radio", "open", "-r", "r1", "--backend", "soapy",
+                "--driver-args", sim_args(), "--freq", "100M", "--rate", "1M",
+                "--gain", "10"});
   ASSERT_EQ(r.status, 0) << r.err;
   EXPECT_NE(r.out.find("configure:"), std::string::npos) << r.out;
   EXPECT_NE(r.out.find("freq: 1e+08"), std::string::npos) << r.out;
@@ -384,10 +414,13 @@ TEST_F(CtlTest, DriverAccess) {
 TEST_F(CtlTest, RxSigmfMatchesTheSimulator) {
   const auto base = dir_ / "cap";
   const int64_t before = sdrstream::host_now_ns();
-  auto r =
-      ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--freq", "100M",
-           "--rate", "1M", "--format", "cs16", "--nsamples", "200000", "-o",
-           base.string(), "--description", "a test", "--author", "me"});
+  auto r = ctl({"rx",        "-s",          unix_,
+                "--backend", "SOAPY",       "--driver-args",
+                sim_args(),  "--freq",      "100M",
+                "--rate",    "1M",          "--format",
+                "cs16",      "--nsamples",  "200000",
+                "-o",        base.string(), "--description",
+                "a test",    "--author",    "me"});
   ASSERT_EQ(r.status, 0) << r.err;
   EXPECT_TRUE(r.out.empty());
   EXPECT_NE(r.err.find("100%"), std::string::npos) << r.err;
@@ -439,6 +472,17 @@ TEST_F(CtlTest, RxTimedStart) {
   EXPECT_GE(*n0, static_cast<int64_t>(0.5 * kRate));
   EXPECT_LT(*n0, static_cast<int64_t>(0.9 * kRate));
   EXPECT_TRUE(matches_from(got, *n0, got.size()));
+
+  // The progress line waits for the first sample, then counts from it.
+  r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--rate", "1M",
+           "--format", "cs16", "--nsamples", "50000", "--start-at", "+2", "-o",
+           (dir_ / "progress").string()});
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.err.find("0/50.00k samples [00:01<00:00, waiting"),
+            std::string::npos)
+      << r.err;
+  EXPECT_NE(r.err.find("100%"), std::string::npos) << r.err;
+  EXPECT_EQ(r.err.find("G samples/s"), std::string::npos) << r.err;
 
   r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--rate", "1M",
            "--nsamples", "1000", "--start-at",
@@ -583,6 +627,127 @@ TEST_F(CtlTest, RxPipeToAReaderThatExits) {
   EXPECT_EQ(fs::file_size(out), 100000u);
   EXPECT_EQ(slurp(status), "0\n");
   EXPECT_TRUE(wait_radios(0));
+}
+
+// rx options for a retried 1 Msps cs16 recording of n samples.
+std::vector<std::string> retry_args(const std::string &server,
+                                    const std::string &args, uint64_t n,
+                                    const std::string &output) {
+  return {"rx",
+          "-s",
+          server,
+          "--driver-args",
+          args,
+          "--rate",
+          "1M",
+          "--format",
+          "cs16",
+          "--nsamples",
+          std::to_string(n),
+          "--retry",
+          "forever",
+          "--retry-delay",
+          "0.1",
+          "--retry-max-delay",
+          "0.5",
+          "-o",
+          output,
+          "-q"};
+}
+
+TEST_F(CtlTest, RxRetryResumesAfterServerRestart) {
+  const auto base = dir_ / "restart";
+  CtlResult r;
+  std::thread rx(
+      [&] { r = ctl(retry_args(unix_, sim_args(), 2000000, base.string())); });
+  ASSERT_TRUE(wait_size(fs::path(base.string() + ".sigmf-data"), 400000));
+  server_->shutdown();
+  server_.reset();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  server_ = start_server(dir_ / "run/sdrstream.sock");
+  rx.join();
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.err.find("rx: attempt 1 failed: session ended: "),
+            std::string::npos)
+      << r.err;
+  sigmf::Reader rec(base);
+  EXPECT_EQ(rec.samples(), 2000000u);
+  EXPECT_GE(rec.metadata().captures.size(), 2u);
+  const auto anns = annotations(base);
+  ASSERT_FALSE(anns.empty());
+  EXPECT_EQ(anns[0].first, "reconnect");
+  EXPECT_NE(anns[0].second.find("session ended"), std::string::npos);
+}
+
+TEST_F(CtlTest, RxRetryResumesAfterTheRadioReturns) {
+  for (const std::string vanish : {"error", "timeout"}) {
+    const auto present = dir_ / ("present-" + vanish);
+    std::ofstream(present) << "";
+    const auto base = dir_ / ("vanish-" + vanish);
+    auto args = retry_args(
+        unix_, sim_args(",presence=" + present.string() + ",vanish=" + vanish),
+        2000000, base.string());
+    // Lost radios are reported at once; a stalled one after the timeout.
+    args.insert(args.end(),
+                {"--stall-timeout", vanish == "error" ? "30" : "1"});
+    CtlResult r;
+    std::thread rx([&] { r = ctl(args); });
+    ASSERT_TRUE(wait_size(fs::path(base.string() + ".sigmf-data"), 400000));
+    fs::remove(present);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    std::ofstream(present) << "";
+    rx.join();
+    ASSERT_EQ(r.status, 0) << r.err;
+    sigmf::Reader rec(base);
+    EXPECT_EQ(rec.samples(), 2000000u);
+    std::vector<std::string> reconnects;
+    for (const auto &[label, comment] : annotations(base)) {
+      if (label == "reconnect") {
+        reconnects.push_back(comment);
+      }
+    }
+    ASSERT_FALSE(reconnects.empty()) << vanish;
+    EXPECT_NE(reconnects[0].find(vanish == "error" ? "radio lost: CORRUPTION"
+                                                   : "no samples for 1 s"),
+              std::string::npos)
+        << reconnects[0];
+    // While the radio is away, opening it fails and is retried too.
+    EXPECT_NE(r.err.find("radio open: "), std::string::npos) << r.err;
+  }
+}
+
+TEST_F(CtlTest, RxRetryWaitsForTheServer) {
+  const auto sock = dir_ / "late/sdrstream.sock";
+  CtlResult r;
+  std::thread rx([&] {
+    r = ctl(retry_args("unix:" + sock.string(), sim_args(), 100000, "-"));
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(800));
+  auto late = start_server(sock);
+  rx.join();
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_EQ(r.out.size(), 100000u * 4);
+  EXPECT_NE(r.err.find("rx: attempt 1 failed: radio open: CANCELLED: "
+                       "session ended: UNAVAILABLE: "),
+            std::string::npos)
+      << r.err;
+
+  // A bounded number of retries, then the last error.
+  r = ctl({"rx", "-s", "unix:" + (dir_ / "none.sock").string(), "--rate", "1M",
+           "--nsamples", "10", "-o", "-", "--retry", "2", "--retry-delay",
+           "0.05"});
+  EXPECT_EQ(r.status, 1);
+  EXPECT_NE(r.err.find("rx: attempt 2 failed"), std::string::npos) << r.err;
+  EXPECT_EQ(r.err.find("rx: attempt 3 failed"), std::string::npos) << r.err;
+  EXPECT_NE(r.err.find("\nerror: radio open: "), std::string::npos) << r.err;
+
+  // Requests the server rejects as invalid are not retried.
+  r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--rate", "1M",
+           "--channels", "9", "--nsamples", "10", "-o", "-", "--retry",
+           "forever"});
+  EXPECT_EQ(r.status, 1);
+  EXPECT_EQ(r.err.find("retrying"), std::string::npos) << r.err;
+  EXPECT_EQ(ctl({"rx", "-s", unix_, "-o", "-", "--retry", "often"}).status, 2);
 }
 
 } // namespace

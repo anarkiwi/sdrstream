@@ -1,9 +1,12 @@
 #pragma once
 
 #include "sdrstreamd/core.hpp"
+#include "sdrstreamd/socket_access.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 
 namespace grpc {
@@ -17,6 +20,9 @@ struct ServerOptions {
   std::vector<std::string> listen;
   // Unix socket paths.
   std::vector<std::string> unix_sockets;
+  // Mode and group applied to each Unix socket once bound.
+  mode_t unix_mode = 0660;
+  std::optional<gid_t> unix_group;
   CoreOptions core;
 };
 
@@ -46,7 +52,9 @@ private:
 };
 
 // Prepare a Unix socket path: create its directory and remove a stale
-// socket. Throws if the path exists and is not a socket.
-void prepare_unix_socket(const std::string &path);
+// socket. Directories it creates get unix_dir_mode(mode) and the group.
+// Throws if the path exists and is not a socket.
+void prepare_unix_socket(const std::string &path, mode_t mode = 0660,
+                         std::optional<gid_t> group = std::nullopt);
 
 } // namespace sdrstreamd

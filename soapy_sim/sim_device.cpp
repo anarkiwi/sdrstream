@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -70,12 +71,32 @@ void requireInterface(const std::string &name) {
 
 } // namespace
 
+bool simPresent(const SoapySDR::Kwargs &args) {
+  const auto it = args.find("presence");
+  return it == args.end() || it->second.empty() ||
+         std::filesystem::exists(it->second);
+}
+
+bool SimDevice::absent() const {
+  return !presence_.empty() && !std::filesystem::exists(presence_);
+}
+
 SimDevice::SimDevice(const SoapySDR::Kwargs &args) {
   auto get = [&](const char *key, const std::string &fallback) {
     const auto it = args.find(key);
     return it == args.end() ? fallback : it->second;
   };
+  if (!simPresent(args)) {
+    throw std::runtime_error("sdrstream_sim: no device at " +
+                             get("presence", ""));
+  }
   serial_ = get("serial", "sim0");
+  presence_ = get("presence", "");
+  const auto vanish = get("vanish", "error");
+  if (vanish != "error" && vanish != "timeout") {
+    throw std::invalid_argument("sdrstream_sim: vanish is error or timeout");
+  }
+  vanish_timeout_ = vanish == "timeout";
   rx_.resize(std::stoul(get("rx_channels", "2")));
   tx_.resize(std::stoul(get("tx_channels", "2")));
   for (auto &c : rx_) {
@@ -682,6 +703,13 @@ int SimDevice::readStream(SoapySDR::Stream *handle, void *const *buffs,
   const auto deadline = Clock::now() + std::chrono::microseconds(timeoutUs);
   flags = 0;
   timeNs = 0;
+  if (absent()) {
+    if (!vanish_timeout_) {
+      return SOAPY_SDR_CORRUPTION;
+    }
+    cv_.wait_until(lock, deadline);
+    return SOAPY_SDR_TIMEOUT;
+  }
   while (true) {
     auto &s = stream(handle);
     if (s.direction != SOAPY_SDR_RX) {
@@ -1129,6 +1157,9 @@ unsigned SimDevice::readGPIODir(const std::string &bank) const {
 namespace {
 
 SoapySDR::KwargsList findSim(const SoapySDR::Kwargs &args) {
+  if (!simPresent(args)) {
+    return {};
+  }
   const auto it = args.find("serial");
   return {{{"driver", kDriverKey},
            {"label", "sdrstream simulator"},

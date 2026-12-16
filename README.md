@@ -17,7 +17,12 @@ client, with built-in recording and transmitting to and from SigMF.
 
 Vendor firmware is not included. Mount a directory at `/vendor`:
 `uhd/images` (UHD FPGA and firmware images), `bladerf/` (FPGA images),
-`soapy/` (extra SoapySDR modules).
+`soapy/` (extra SoapySDR modules). To fetch UHD images, e.g. for B2xx:
+
+```bash
+docker run --rm -v "$PWD/vendor:/vendor" --entrypoint uhd_images_downloader \
+    sdrstream -t b2xx -i /vendor/uhd/images
+```
 
 ## Quick start
 
@@ -30,6 +35,10 @@ docker run -d --name sdrstream --device /dev/bus/usb \
 ```
 
 It listens for gRPC on `0.0.0.0:50051` and `unix:///run/sdrstream/sdrstream.sock`.
+The socket is mode `0660`, owned by the container's root; for other host
+users add `--unix-mode 0666`, or `--unix-group GID` for a group they are
+in (arguments after the image replace the default ones, so repeat
+`--listen 0.0.0.0:50051 --unix /run/sdrstream/sdrstream.sock`).
 
 Radio config (`adsb.yaml`), with the fields of `RadioOpen`:
 
@@ -57,9 +66,10 @@ sdrstreamctl -s radio-host:50051 devices --filter driver=rtlsdr
 sdrstreamctl -s radio-host:50051 status
 sdrstreamctl -s radio-host:50051 events
 
-# ADS-B into dump1090; the radio is released when dump1090 exits
+# ADS-B into dump1090, reconnecting whenever the radio host comes back;
+# the radio is released when dump1090 exits
 sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 \
-    --data tcp://radio-host:5600 -o - -q \
+    --data tcp://radio-host:5600 --retry forever -o - -q \
   | dump1090 --ifile - --iformat UC8 --write-json /dev/shm
 
 # 10 s to capture.sigmf-data / capture.sigmf-meta, starting 2 s ahead
@@ -106,6 +116,7 @@ docker buildx build --target grcompat .                    # GNU Radio and gr-os
 docker buildx build --target dump1090 .                    # dump1090 decoding sdrstreamctl rx
 docker buildx build --target sdrstream -t sdrstream --load .
 docker buildx build --target sdrstreamctl -t sdrstreamctl --load .
+tools/hw-check.sh --args type=b200 --backends uhd,soapy   # an attached radio
 ```
 
 Tests run against `soapy_sim`, a SoapySDR module (`driver=sdrstream_sim`)

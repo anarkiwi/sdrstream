@@ -13,6 +13,7 @@ add_library(
   rx_stream.cpp
   scheduler.cpp
   server.cpp
+  socket_access.cpp
   soapy_device.cpp
   uhd_device.cpp
   usrp_ops_uhd.cpp

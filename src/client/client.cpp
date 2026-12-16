@@ -5,6 +5,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include <condition_variable>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -19,6 +20,37 @@ v1::Reply ended_reply(uint64_t id, const std::string &why) {
   r.mutable_error()->set_code(v1::Error::CANCELLED);
   r.mutable_error()->set_message("session ended: " + why);
   return r;
+}
+
+const char *code_name(grpc::StatusCode code) {
+  static constexpr const char *kNames[] = {"OK",
+                                           "CANCELLED",
+                                           "UNKNOWN",
+                                           "INVALID_ARGUMENT",
+                                           "DEADLINE_EXCEEDED",
+                                           "NOT_FOUND",
+                                           "ALREADY_EXISTS",
+                                           "PERMISSION_DENIED",
+                                           "RESOURCE_EXHAUSTED",
+                                           "FAILED_PRECONDITION",
+                                           "ABORTED",
+                                           "OUT_OF_RANGE",
+                                           "UNIMPLEMENTED",
+                                           "INTERNAL",
+                                           "UNAVAILABLE",
+                                           "DATA_LOSS",
+                                           "UNAUTHENTICATED"};
+  const auto i = static_cast<std::size_t>(code);
+  return i < std::size(kNames) ? kNames[i] : "UNKNOWN";
+}
+
+// Why a session stream ended, as "CODE: message".
+std::string status_text(const grpc::Status &status) {
+  if (status.ok()) {
+    return "closed";
+  }
+  return std::string(code_name(status.error_code())) + ": " +
+         status.error_message();
 }
 
 std::chrono::system_clock::time_point deadline(std::chrono::milliseconds t) {
@@ -60,12 +92,17 @@ public:
       }
       fut = pending_[req.id()].get_future();
     }
-    bool sent = false;
+    bool closed_for_writing = false;
     {
       std::lock_guard lock(write_m_);
-      sent = !writes_done_ && !finished_ && stream_->Write(req);
+      closed_for_writing = writes_done_ || finished_;
+      // A failed write means the stream is broken: the read loop then ends
+      // and resolves the request with the stream's status.
+      if (!closed_for_writing) {
+        stream_->Write(req);
+      }
     }
-    if (!sent) {
+    if (closed_for_writing) {
       resolve(ended_reply(req.id(), "stream closed for writing"));
     }
     return fut;
@@ -107,6 +144,11 @@ public:
   bool closed() const override {
     std::lock_guard lock(m_);
     return ended_;
+  }
+
+  std::string end_reason() const override {
+    std::lock_guard lock(m_);
+    return end_reason_;
   }
 
 private:
@@ -151,13 +193,12 @@ private:
     {
       std::lock_guard lock(m_);
       ended_ = true;
-      end_reason_ = status.ok() ? "closed" : status.error_message();
+      end_reason_ = status_text(status);
       std::swap(orphans, pending_);
       cv_.notify_all();
     }
     for (auto &[id, p] : orphans) {
-      p.set_value(
-          ended_reply(id, status.ok() ? "closed" : status.error_message()));
+      p.set_value(ended_reply(id, status_text(status)));
     }
   }
 
@@ -250,7 +291,7 @@ v1::EnumerateReply Client::enumerate(const v1::EnumerateRequest &req,
   v1::EnumerateReply reply;
   const auto status = impl_->stub->Enumerate(&ctx, req, &reply);
   if (!status.ok()) {
-    throw RpcError(status.error_code(), status.error_message());
+    throw RpcError(status.error_code(), status_text(status));
   }
   return reply;
 }
@@ -261,7 +302,7 @@ v1::Status Client::status(std::chrono::milliseconds timeout) {
   v1::Status reply;
   const auto status = impl_->stub->GetStatus(&ctx, v1::StatusRequest{}, &reply);
   if (!status.ok()) {
-    throw RpcError(status.error_code(), status.error_message());
+    throw RpcError(status.error_code(), status_text(status));
   }
   return reply;
 }

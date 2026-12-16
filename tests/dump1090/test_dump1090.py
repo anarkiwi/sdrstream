@@ -32,12 +32,9 @@ def free_port():
         return sock.getsockname()[1]
 
 
-@pytest.fixture(name="server")
-def fixture_server(tmp_path):
-    """sdrstreamd on a Unix socket and TCP: (unix target, tcp target)."""
+def start_server(sock, tcp):
+    """sdrstreamd on a Unix socket and TCP, once it is listening."""
     assert SDRSTREAMD, "sdrstreamd not found"
-    sock = tmp_path / "sdrstream.sock"
-    tcp = f"127.0.0.1:{free_port()}"
     # pylint: disable-next=consider-using-with
     proc = subprocess.Popen(
         [SDRSTREAMD, "--unix", str(sock), "--listen", tcp, "--status-interval", "0"],
@@ -49,9 +46,23 @@ def fixture_server(tmp_path):
         assert proc.poll() is None, "sdrstreamd exited"
         time.sleep(0.05)
     assert sock.exists(), "sdrstreamd did not start"
-    yield f"unix:{sock}", tcp
+    return proc
+
+
+def stop_server(proc):
+    """Stop sdrstreamd."""
     proc.terminate()
     proc.wait(timeout=30)
+
+
+@pytest.fixture(name="server")
+def fixture_server(tmp_path):
+    """sdrstreamd on a Unix socket and TCP: (unix target, tcp target)."""
+    sock = tmp_path / "sdrstream.sock"
+    tcp = f"127.0.0.1:{free_port()}"
+    proc = start_server(sock, tcp)
+    yield f"unix:{sock}", tcp
+    stop_server(proc)
 
 
 def aircraft(json_dir):
@@ -136,3 +147,50 @@ def test_tcp_with_data_endpoint(server, tmp_path):
     _, tcp = server
     data = f"tcp://127.0.0.1:{free_port()}"
     check(*run_pipeline(tcp, ["--data", data], tmp_path))
+
+
+def messages(json_dir):
+    """Messages dump1090 has decoded from the simulated aircraft."""
+    return aircraft(json_dir).get(ICAO, {}).get("messages", 0)
+
+
+def wait_messages(json_dir, count, dump):
+    """Wait until dump1090, still running, has decoded more than count."""
+    deadline = time.monotonic() + DECODE_SECONDS
+    while messages(json_dir) <= count and time.monotonic() < deadline:
+        assert dump.poll() is None, "dump1090 exited"
+        time.sleep(0.25)
+    return messages(json_dir)
+
+
+def test_server_restart(tmp_path):
+    """rx --retry forever keeps dump1090 fed across a server restart."""
+    sock = tmp_path / "sdrstream.sock"
+    tcp = f"127.0.0.1:{free_port()}"
+    proc = start_server(sock, tcp)
+    json_dir = tmp_path / "json"
+    json_dir.mkdir()
+    rx_cmd = [SDRSTREAMCTL, "rx", "-s", f"unix:{sock}", "-c", str(CONFIG)]
+    rx_cmd += ["--format", "cu8", "-o", "-", "-q", "--retry", "forever"]
+    rx_cmd += ["--retry-delay", "0.2", "--retry-max-delay", "1"]
+    dump_cmd = [DUMP1090, "--ifile", "-", "--iformat", "UC8", "--quiet"]
+    dump_cmd += ["--write-json", str(json_dir), "--write-json-every", "0.5"]
+    # pylint: disable-next=consider-using-with
+    rx = subprocess.Popen(rx_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # pylint: disable-next=consider-using-with
+    dump = subprocess.Popen(dump_cmd, stdin=rx.stdout, stdout=subprocess.DEVNULL)
+    rx.stdout.close()
+    try:
+        before = wait_messages(json_dir, 0, dump)
+        assert before > 0, "nothing decoded before the restart"
+        stop_server(proc)
+        time.sleep(1)
+        proc = start_server(sock, tcp)
+        after = wait_messages(json_dir, before + 10, dump)
+        assert after > before + 10, (before, after)
+    finally:
+        dump.terminate()
+        dump.wait(timeout=30)
+        stop_server(proc)
+    _, err = rx.communicate(timeout=30)
+    assert "retrying in" in err.decode(), err
