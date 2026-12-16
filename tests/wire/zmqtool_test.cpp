@@ -8,6 +8,7 @@
 #include <fstream>
 #include <future>
 #include <sstream>
+#include <thread>
 #include <zlib.h>
 
 namespace sdrstream::zmqtool {
@@ -34,6 +35,18 @@ protected:
   }
   void TearDown() override { std::filesystem::remove_all(dir_); }
   std::string endpoint() const { return "ipc://" + (dir_ / "s").string(); }
+  // Wait until a binding peer has created the ipc endpoint.
+  bool
+  bound(std::chrono::milliseconds timeout = std::chrono::seconds(10)) const {
+    const auto until = std::chrono::steady_clock::now() + timeout;
+    while (!std::filesystem::exists(dir_ / "s")) {
+      if (std::chrono::steady_clock::now() > until) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+  }
   std::string path(const std::string &name) const {
     return (dir_ / name).string();
   }
@@ -72,6 +85,7 @@ TEST_F(ZmqTool, PushToPullWithTags) {
                  "--format", "cs16", "--count", "5", "--output",
                  path("payload")});
   });
+  ASSERT_TRUE(bound());
   Result p = tool({"pub",
                    endpoint(),
                    "--socket",
