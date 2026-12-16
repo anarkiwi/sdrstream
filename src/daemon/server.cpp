@@ -169,10 +169,22 @@ private:
   bool stopping_ = false;
 };
 
-void prepare_unix_socket(const std::string &path) {
+void prepare_unix_socket(const std::string &path, mode_t mode,
+                         std::optional<gid_t> group) {
   const fs::path p(path);
+  std::vector<fs::path> created;
+  for (auto d = p.parent_path(); !d.empty() && !fs::exists(d);
+       d = d.parent_path()) {
+    created.push_back(d);
+    if (d == d.parent_path()) {
+      break;
+    }
+  }
   if (p.has_parent_path()) {
     fs::create_directories(p.parent_path());
+  }
+  for (const auto &d : created) {
+    set_unix_socket_access(d.string(), unix_dir_mode(mode), group);
   }
   struct stat st{};
   if (lstat(path.c_str(), &st) == 0) {
@@ -185,6 +197,8 @@ void prepare_unix_socket(const std::string &path) {
 }
 
 Server::Server(ServerOptions options) : options_(std::move(options)) {
+  options_.core.ipc_access =
+      SocketAccess{options_.unix_mode, options_.unix_group};
   core_ = std::make_unique<Core>(std::move(options_.core));
   service_ = std::make_unique<Service>(*core_);
 }
@@ -203,7 +217,7 @@ void Server::start() {
                              ports.back().get());
   }
   for (const auto &path : options_.unix_sockets) {
-    prepare_unix_socket(path);
+    prepare_unix_socket(path, options_.unix_mode, options_.unix_group);
     builder.AddListeningPort("unix:" + path, grpc::InsecureServerCredentials());
   }
   builder.RegisterService(service_.get());
@@ -222,6 +236,13 @@ void Server::start() {
                          std::to_string(*ports[i]));
   }
   for (const auto &path : options_.unix_sockets) {
+    try {
+      set_unix_socket_access(path, options_.unix_mode, options_.unix_group);
+    } catch (const std::exception &) {
+      server_->Shutdown();
+      server_.reset();
+      throw;
+    }
     addresses_.push_back("unix:" + path);
   }
   core_->set_listen(addresses_);

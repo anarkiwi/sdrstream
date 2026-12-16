@@ -233,6 +233,66 @@ TEST_F(RxPathTest, TimedChangesLandOnTheirSample) {
   EXPECT_DOUBLE_EQ(chunks[1]->freq.at(0), 2e8);
 }
 
+TEST_F(RxPathTest, SubSampleTimeJitterIsNotAGap) {
+  path_.on_command(v1::StreamCommand::START_CONTINUOUS);
+  // 1 Msps: reads 100 samples (100 us) apart, the second a quarter sample
+  // late, the fourth half a sample late.
+  script_.push(data(100, 1000400));
+  script_.push(data(100, 1100650));
+  script_.push(data(100, 1200400));
+  script_.push(data(100, 1300900));
+  script_.push(data(100, 1400900, true));
+  ASSERT_EQ(sink_->wait_tags("rx_eob", 1).size(), 1u);
+  const auto times = sink_->wait_tags("rx_time", 2);
+  ASSERT_EQ(times.size(), 2u);
+  EXPECT_EQ(times[0].offset, 0u);
+  EXPECT_EQ(times[1].offset, 300u);
+}
+
+TEST_F(RxPathTest, RepeatedHardErrorsLoseTheDevice) {
+  std::mutex m;
+  std::condition_variable cv;
+  std::vector<std::string> lost;
+  path_.set_lost([&](const std::string &reason) {
+    std::lock_guard lock(m);
+    lost.push_back(reason);
+    cv.notify_all();
+  });
+  path_.on_command(v1::StreamCommand::START_CONTINUOUS);
+  RxRead bad;
+  bad.error = RxRead::Error::OTHER;
+  bad.message = "gone";
+  // Data between errors restarts the count.
+  for (int i = 0; i < RxPath::kLostAfter - 1; ++i) {
+    script_.push(bad);
+  }
+  script_.push(data(10, 1000000));
+  for (int i = 0; i < RxPath::kLostAfter + 3; ++i) {
+    script_.push(bad);
+  }
+  std::unique_lock lock(m);
+  ASSERT_TRUE(cv.wait_for(lock, kWait, [&] { return !lost.empty(); }));
+  EXPECT_EQ(lost, std::vector<std::string>{"gone"});
+  lock.unlock();
+  // The reader stops: the rest stay unread until the next open.
+  const auto errors = sink_->wait_tags("rx_error", 2 * RxPath::kLostAfter - 1);
+  EXPECT_EQ(errors.size(), 2u * RxPath::kLostAfter - 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  size_t seen = 0;
+  for (const auto &c : sink_->chunks()) {
+    for (const auto &t : c->tags) {
+      seen += t.key == "rx_error" ? 1 : 0;
+    }
+  }
+  EXPECT_EQ(seen, 2u * RxPath::kLostAfter - 1);
+  path_.open(&script_, one_channel());
+  path_.on_command(v1::StreamCommand::START_CONTINUOUS);
+  EXPECT_EQ(sink_->wait_tags("rx_error", 2 * RxPath::kLostAfter + 2).size(),
+            2u * RxPath::kLostAfter + 2);
+  lock.lock();
+  EXPECT_EQ(lost.size(), 1u);
+}
+
 TEST_F(RxPathTest, IdleChangesMarkersAndDraining) {
   path_.set_freq(0, 1.5e8, std::nullopt);
   path_.mark(5);

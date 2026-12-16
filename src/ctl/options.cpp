@@ -106,6 +106,17 @@ v1::SampleFormat parse_format(const std::string &text) {
   throw UsageError("unknown format '" + text + "' (cf32, cs16, cs8, cu8)");
 }
 
+v1::Backend parse_backend(const std::string &text) {
+  const auto t = lower(text);
+  if (t == "soapy") {
+    return v1::SOAPY;
+  }
+  if (t == "uhd") {
+    return v1::UHD;
+  }
+  throw UsageError("unknown backend '" + text + "' (soapy, uhd)");
+}
+
 v1::Direction parse_direction(const std::string &text) {
   const auto t = lower(text);
   if (t == "rx") {
@@ -221,6 +232,7 @@ void add_radio_options(CLI::App *cmd, RadioOptions &o,
   cmd->add_option("-c,--config", o.config,
                   "Radio config: YAML with the fields of RadioOpen");
   cmd->add_option("-r,--radio", o.radio_id, "Radio id");
+  cmd->add_option("--backend", o.backend, "Backend: soapy or uhd");
   cmd->add_option("--driver-args", o.driver_args,
                   "Driver args, e.g. driver=rtlsdr,serial=00000001");
   cmd->add_option("--host-format", o.format,
@@ -250,6 +262,9 @@ v1::RadioOpen load_radio(const RadioOptions &o) {
   }
   if (!o.radio_id.empty()) {
     open.set_radio_id(o.radio_id);
+  }
+  if (!o.backend.empty()) {
+    open.set_backend(parse_backend(o.backend));
   }
   if (!o.driver_args.empty()) {
     open.set_driver_args(o.driver_args);

@@ -15,13 +15,19 @@ class Stream;
 namespace sdrstreamd {
 
 // What a SoapySDR module is known to implement beyond what the Soapy API
-// reports, by driver key.
+// reports, by module name.
 struct SoapyDriverTraits {
   bool timed_commands = false;
   bool chained_bursts = false;
   bool device_barrier = false;
 };
-SoapyDriverTraits soapy_driver_traits(const std::string &driver_key);
+SoapyDriverTraits soapy_driver_traits(const std::string &module);
+
+// The module a device was opened through: the driver= key of its args, else
+// its driver key. SoapyUHD's driver key is the USRP type (b200, x300), not
+// the module.
+std::string soapy_module(const std::string &driver_args,
+                         const std::string &driver_key);
 
 // SoapySDR format name for a sample format, and back (FORMAT_UNSPECIFIED
 // for formats sdrstream does not carry).
@@ -67,6 +73,7 @@ private:
   SoapySDR::Device *dev_ = nullptr;
   const v1::RadioOpen open_;
   std::string driver_;
+  std::string module_;
   v1::SampleFormat format_ = v1::CS16;
   SoapySDR::Stream *rx_stream_ = nullptr;
   std::vector<uint32_t> rx_channels_;

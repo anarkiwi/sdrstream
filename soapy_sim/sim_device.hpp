@@ -25,6 +25,9 @@ inline constexpr const char *kDriverKey = "sdrstream_sim";
 inline constexpr std::size_t kMtu = 2040;
 inline constexpr std::size_t kTxBufferSamples = 8 * kMtu;
 
+// False if args name a presence file that does not exist.
+bool simPresent(const SoapySDR::Kwargs &args);
+
 class SimDevice : public SoapySDR::Device {
 public:
   explicit SimDevice(const SoapySDR::Kwargs &args);
@@ -254,6 +257,11 @@ private:
   long long cmdTime_ = 0;
 
   std::string serial_;
+  // With presence=PATH the device exists only while PATH does; while it is
+  // missing reads fail (vanish=error) or time out (vanish=timeout).
+  std::string presence_;
+  bool vanish_timeout_ = false;
+  bool absent() const;
   double masterClock_ = 32e6;
   std::string clockSource_ = "internal";
   std::string timeSource_ = "internal";

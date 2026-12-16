@@ -33,7 +33,8 @@ class Session {
 public:
   virtual ~Session() = default;
   // Assigns an id if req.id is 0. The future always gets a Reply: if the
-  // session ends first, one with a CANCELLED error. Throws
+  // session ends first, one with a CANCELLED error whose message carries
+  // the stream's gRPC status ("session ended: UNAVAILABLE: ..."). Throws
   // std::invalid_argument if the id is already awaiting a reply.
   virtual std::future<v1::Reply> send(v1::Request req) = 0;
   // send() and wait. Throws RpcError(DEADLINE_EXCEEDED) on timeout.
@@ -47,6 +48,8 @@ public:
   close(std::chrono::milliseconds timeout = std::chrono::seconds(5)) = 0;
   // True once the stream has ended.
   virtual bool closed() const = 0;
+  // Why the stream ended ("closed" or "CODE: message"); empty before.
+  virtual std::string end_reason() const = 0;
 };
 
 // Notices from WatchEvents until stopped.

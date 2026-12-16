@@ -113,6 +113,11 @@ void RxPath::set_notice(NoticeFn fn) {
   notice_ = std::move(fn);
 }
 
+void RxPath::set_lost(LostFn fn) {
+  std::lock_guard lock(m_);
+  lost_fn_ = std::move(fn);
+}
+
 void RxPath::set_timeouts(int64_t read_us, int64_t burst_ns) {
   std::lock_guard lock(m_);
   read_timeout_us_ = read_us;
@@ -141,6 +146,8 @@ void RxPath::open(RxSource *source, RxStreamer streamer) {
   outstanding_ = 0;
   need_time_ = true;
   base_.reset();
+  hard_errors_ = 0;
+  lost_ = false;
   cv_.notify_all();
 }
 
@@ -412,8 +419,9 @@ void RxPath::on_data(const RxRead &r, const std::shared_ptr<RxChunk> &chunk) {
   const int64_t idx0 = sample_index(t0, rt, false);
   bool timing = need_time_ || !base_;
   if (!timing && r.has_time) {
-    timing =
-        idx0 != base_->first + static_cast<int64_t>(offset_ - base_->second);
+    const double elapsed = static_cast<double>(t0 - base_->first) * rt / 1e9 -
+                           static_cast<double>(offset_ - base_->second);
+    timing = rt <= 0 || std::abs(elapsed) >= 0.5;
   }
   const auto due = take_due(r.n, idx0);
   for (const auto &d : due) {
@@ -434,7 +442,7 @@ void RxPath::on_data(const RxRead &r, const std::shared_ptr<RxChunk> &chunk) {
   if (timing) {
     auto t = timing_tags(offset_, t0, streamer_.channels, rates_, freqs_);
     tags.insert(tags.begin(), t.begin(), t.end());
-    base_ = {idx0, offset_};
+    base_ = {t0, offset_};
   }
   chunk->time_ns = t0;
   chunk->rate = rates_;
@@ -522,10 +530,10 @@ void RxPath::on_idle() {
 void RxPath::loop() {
   std::unique_lock lock(m_);
   while (!stopping_) {
-    if (paused_ || !source_ || !armed_) {
+    if (paused_ || !source_ || !armed_ || lost_) {
       flush_untimed();
       cv_.wait(lock, [&] {
-        return stopping_ || (!paused_ && source_ && armed_) ||
+        return stopping_ || (!paused_ && source_ && armed_ && !lost_) ||
                untimed_pending();
       });
       continue;
@@ -564,6 +572,20 @@ void RxPath::loop() {
       }
     } else {
       on_error(lock, r);
+    }
+    hard_errors_ = r.error == RxRead::Error::OTHER ? hard_errors_ + 1
+                   : r.n > 0                       ? 0
+                                                   : hard_errors_;
+    if (hard_errors_ >= kLostAfter && !lost_) {
+      lost_ = true;
+      auto fn = lost_fn_;
+      spdlog::warn("rx: device lost after {} read errors: {}", hard_errors_,
+                   r.message);
+      lock.unlock();
+      if (fn) {
+        fn(r.message);
+      }
+      lock.lock();
     }
   }
 }

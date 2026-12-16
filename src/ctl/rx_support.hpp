@@ -41,18 +41,51 @@ std::string si(double v);
 // "mm:ss" or "h:mm:ss".
 std::string clock_text(double seconds);
 
+// "forever" (none) or a count of retries.
+std::optional<uint64_t> parse_retry(const std::string &text);
+
+// When rx retries after a failed attempt: up to max_retries failures in a
+// row (none: forever), waiting initial seconds, doubling up to max_delay.
+// An attempt that streamed for at least max_delay seconds resets both.
+class RetryPolicy {
+public:
+  RetryPolicy(std::optional<uint64_t> max_retries, double initial,
+              double max_delay);
+  // After a failed attempt that streamed for this many seconds: the delay
+  // before the next attempt, or none to give up.
+  std::optional<double> next(double streamed);
+  // Failures in a row so far.
+  uint64_t failures() const { return failures_; }
+
+private:
+  std::optional<uint64_t> max_retries_;
+  double initial_;
+  double max_delay_;
+  double delay_;
+  uint64_t failures_ = 0;
+};
+
 // A tqdm-style progress line on err, redrawn in place at most every
 // interval and once at the end.
 class Progress {
 public:
   Progress(std::ostream &err, bool enabled, std::optional<uint64_t> total,
            std::chrono::milliseconds interval = std::chrono::milliseconds(500));
+  void set_total(std::optional<uint64_t> total) { total_ = total; }
   void update(uint64_t samples, uint64_t errors, uint64_t dropped);
   void finish(uint64_t samples, uint64_t errors, uint64_t dropped);
-  // elapsed: seconds since the start; streaming: seconds since the first
-  // sample, for the rate.
+  // A line of its own on err, whether or not the progress line is shown.
+  void log(const std::string &line);
+  // The stream was lost with samples written so far: count a reconnect and
+  // wait for more.
+  void reconnecting(uint64_t samples);
+  // elapsed: seconds since the start; rate: samples per second, or none
+  // while waiting for the first sample.
   std::string line(uint64_t samples, uint64_t errors, uint64_t dropped,
-                   double elapsed, double streaming) const;
+                   double elapsed, std::optional<double> rate) const;
+  // The rate from the samples received after the first read and the
+  // seconds since it; 0 until a quarter second has passed.
+  static double rate(uint64_t since_first, double streaming);
 
 private:
   std::ostream &err_;
@@ -62,6 +95,8 @@ private:
   std::chrono::steady_clock::time_point start_;
   std::chrono::steady_clock::time_point last_;
   std::optional<std::chrono::steady_clock::time_point> first_;
+  uint64_t first_samples_ = 0;
+  uint64_t reconnects_ = 0;
   bool drawn_ = false;
   void draw(uint64_t samples, uint64_t errors, uint64_t dropped);
 };
@@ -91,6 +126,12 @@ public:
   // Write the first n samples of a read from per-channel buffers. False if
   // the output was closed (a pipe whose reader exited).
   bool add(const ReadResult &r, std::span<void *const> buffers, size_t n);
+  // The stream was interrupted: annotate the point (SigMF label
+  // "reconnect", once until samples resume) and start a new capture
+  // segment at the next sample, with the time offset and frequency resume
+  // gives.
+  void interrupted(const std::string &why);
+  void resume(int64_t time_offset_ns, std::optional<double> freq);
   void finish();
   uint64_t samples() const { return samples_; }
   uint64_t errors() const { return errors_; }
@@ -114,6 +155,7 @@ private:
   std::optional<uint64_t> capture_index_;
   std::optional<int64_t> capture_time_;
   bool first_ = true;
+  bool interrupted_ = false;
 };
 
 } // namespace sdrstream::ctl

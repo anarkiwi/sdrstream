@@ -31,7 +31,8 @@ bool timing_key(const std::string &key) {
 } // namespace
 
 RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
-                   v1::SampleFormat host_format, uint64_t base_offset)
+                   v1::SampleFormat host_format, uint64_t base_offset,
+                   const std::optional<SocketAccess> &ipc_access)
     : id_(cfg.stream_id()), cfg_(cfg), channels_(std::move(channels)),
       wire_format_(cfg.wire_format() == v1::FORMAT_UNSPECIFIED
                        ? host_format
@@ -75,12 +76,18 @@ RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
       } else {
         s->bind(ep);
         endpoints_.push_back(s->get(zmq::sockopt::last_endpoint));
+        const auto path = ipc_path(endpoints_.back());
+        if (ipc_access && !path.empty()) {
+          set_unix_socket_access(path, ipc_access->mode, ipc_access->group);
+        }
       }
       sockets_.push_back(std::move(s));
     }
   } catch (const zmq::error_t &e) {
     throw CommandError(v1::Error::INVALID_ARGUMENT,
                        "stream " + id_ + ": " + e.what());
+  } catch (const std::runtime_error &e) {
+    throw CommandError(v1::Error::INTERNAL, "stream " + id_ + ": " + e.what());
   }
   window_start_ns_ = host_now_ns();
   thread_ = std::thread([this] { loop(); });

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sdrstreamd/data_stream.hpp"
+#include "sdrstreamd/socket_access.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -8,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,9 +36,11 @@ class RxStream : public DataStream {
 public:
   static constexpr size_t kQueueDepth = 64;
 
-  // Binds (or connects) the sockets. Throws CommandError.
+  // Binds (or connects) the sockets, applying ipc_access to bound ipc://
+  // endpoints. Throws CommandError.
   RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
-           v1::SampleFormat host_format, uint64_t base_offset);
+           v1::SampleFormat host_format, uint64_t base_offset,
+           const std::optional<SocketAccess> &ipc_access = std::nullopt);
   ~RxStream() override;
   RxStream(const RxStream &) = delete;
   RxStream &operator=(const RxStream &) = delete;
