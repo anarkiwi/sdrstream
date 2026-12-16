@@ -643,19 +643,21 @@ TEST_F(SimTxTest, BurstIsCapturedAndAcknowledged) {
   auto *s = tx();
   dev->activateStream(s);
   const auto data = ramp(3 * kMtu + 10, 0);
+  // Start far enough ahead that a slow host cannot starve the burst.
+  const long long start = dev->getHardwareTime() + 200000000LL;
   size_t sent = 0;
   while (sent < data.size() / 2) {
     const void *buf = data.data() + 2 * sent;
-    int flags = SOAPY_SDR_END_BURST;
-    const int ret =
-        dev->writeStream(s, &buf, data.size() / 2 - sent, flags, 0, kTimeoutUs);
+    int flags = SOAPY_SDR_END_BURST | (sent == 0 ? SOAPY_SDR_HAS_TIME : 0);
+    const int ret = dev->writeStream(s, &buf, data.size() / 2 - sent, flags,
+                                     start, kTimeoutUs);
     ASSERT_GT(ret, 0);
     EXPECT_LE(static_cast<size_t>(ret), kMtu);
     sent += static_cast<size_t>(ret);
   }
   int flags = 0;
   long long t = 0;
-  EXPECT_EQ(status(s, flags, t), 0);
+  EXPECT_EQ(status(s, flags, t, 500000), 0);
   EXPECT_EQ(flags, SOAPY_SDR_END_BURST);
   EXPECT_EQ(status(s, flags, t, 20000), SOAPY_SDR_TIMEOUT);
   EXPECT_EQ(captured(path.string()), data);
