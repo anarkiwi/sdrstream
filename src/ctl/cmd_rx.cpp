@@ -150,7 +150,8 @@ int rx(Context &ctx, const RxOptions &o) {
 
   req.Clear();
   auto *sc = req.mutable_stream_create();
-  sc->set_stream_id("rx-" + unique);
+  const std::string stream_id = "rx-" + unique;
+  sc->set_stream_id(stream_id);
   sc->set_radio_id(radio_id);
   sc->set_direction(v1::RX);
   for (auto c : channels) {
@@ -177,7 +178,7 @@ int rx(Context &ctx, const RxOptions &o) {
 
   Recorder recorder(ro, ctx.out);
   req.Clear();
-  req.mutable_stream_start()->set_stream_id(sc->stream_id());
+  req.mutable_stream_start()->set_stream_id(stream_id);
   call(*session, req, "stream start");
 
   std::optional<std::future<v1::Reply>> command;
