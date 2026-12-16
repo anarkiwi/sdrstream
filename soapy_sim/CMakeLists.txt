@@ -1,4 +1,4 @@
-add_library(sdrstream_sim_signal STATIC sim_signal.cpp)
+add_library(sdrstream_sim_signal STATIC sim_signal.cpp sim_adsb.cpp)
 target_include_directories(sdrstream_sim_signal
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sdrstream_sim_signal PUBLIC SoapySDR)

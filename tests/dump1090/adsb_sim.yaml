@@ -1,0 +1,7 @@
+radio_id: adsb
+backend: SOAPY
+driver_args: driver=sdrstream_sim,serial=dump1090,signal=adsb
+channels:
+  - channel: 0
+    freq: 1090000000
+    rate: 2400000

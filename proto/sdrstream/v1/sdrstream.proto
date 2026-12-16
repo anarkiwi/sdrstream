@@ -338,7 +338,7 @@ message ZmqTransport {
 }
 
 message RtlTcpTransport {
-  string listen = 1; // host:port
+  string listen = 1; // host:port; empty is 0.0.0.0:1234, port 0 picks one
   // Apply client commands to the radio. Off: they are read and ignored.
   bool allow_control = 2;
   uint32 tuner_type = 3; // header tuner type; 0 picks from the driver

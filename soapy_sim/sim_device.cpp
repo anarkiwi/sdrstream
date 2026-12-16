@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -665,8 +666,9 @@ void SimDevice::generate(const Stream &s, void *const *buffs, std::int64_t n0,
       const std::int64_t n = n0 + static_cast<std::int64_t>(i);
       const std::int64_t m = n - lag;
       const auto v =
-          selfTest_
-              ? selfTestSample(m)
+          selfTest_ ? selfTestSample(m)
+          : signal_ == "adsb"
+              ? adsb_.sample(ch, m, s.rate)
               : toneSample(ch, m, s.rate, toneHzAt(ch, sampleTime(n, s.rate)));
       storeSample(s.format, buffs[p], i, v);
     }
@@ -959,6 +961,17 @@ SoapySDR::ArgInfoList SimDevice::getSettingInfo() const {
               "baseband tone frequency when tone_freq is 0"),
       argInfo("tone_freq", "0", T::FLOAT,
               "RF frequency of the simulated emitter, 0 for none"),
+      argInfo("signal", "tone", T::STRING,
+              "RX signal: tone, or adsb for Mode S extended squitters"),
+      argInfo("adsb_icao", "c0ffee", T::STRING,
+              "ICAO address (hex) of the simulated aircraft"),
+      argInfo("adsb_interval_us", "50000", T::FLOAT,
+              "microseconds between ADS-B frames"),
+      argInfo("biastee", "false", T::BOOL, "bias tee power (recorded only)"),
+      argInfo("direct_samp", "0", T::INT,
+              "direct sampling mode 0, 1 or 2 (recorded only)"),
+      argInfo("offset_tune", "false", T::BOOL, "offset tuning (recorded only)"),
+      argInfo("digital_agc", "false", T::BOOL, "digital AGC (recorded only)"),
       argInfo("last_error", "", T::STRING,
               "read only: last stream error (late, broken_chain, overflow, "
               "underflow)"),
@@ -985,6 +998,29 @@ void SimDevice::writeSetting(const std::string &key, const std::string &value) {
     toneOffset_ = std::stod(value);
   } else if (key == "tone_freq") {
     toneFreq_ = std::stod(value);
+  } else if (key == "biastee") {
+    biasTee_ = parseBool(value);
+  } else if (key == "direct_samp") {
+    const auto mode = std::stoi(value);
+    if (mode < 0 || mode > 2) {
+      throw std::invalid_argument("sdrstream_sim: direct_samp is 0, 1 or 2");
+    }
+    directSamp_ = mode;
+  } else if (key == "offset_tune") {
+    offsetTune_ = parseBool(value);
+  } else if (key == "digital_agc") {
+    digitalAgc_ = parseBool(value);
+  } else if (key == "signal") {
+    if (value != "tone" && value != "adsb") {
+      throw std::invalid_argument("sdrstream_sim: signal is tone or adsb");
+    }
+    signal_ = value;
+  } else if (key == "adsb_icao") {
+    adsb_ =
+        AdsbSignal(static_cast<std::uint32_t>(std::stoul(value, nullptr, 16)),
+                   adsb_.intervalUs());
+  } else if (key == "adsb_interval_us") {
+    adsb_ = AdsbSignal(adsb_.icao(), std::stod(value));
   } else if (key == "last_error") {
     lastError_ = value;
   } else {
@@ -1020,6 +1056,29 @@ std::string SimDevice::readSetting(const std::string &key) const {
   }
   if (key == "tone_freq") {
     return std::to_string(toneFreq_);
+  }
+  if (key == "biastee") {
+    return boolString(biasTee_);
+  }
+  if (key == "direct_samp") {
+    return std::to_string(directSamp_);
+  }
+  if (key == "offset_tune") {
+    return boolString(offsetTune_);
+  }
+  if (key == "digital_agc") {
+    return boolString(digitalAgc_);
+  }
+  if (key == "signal") {
+    return signal_;
+  }
+  if (key == "adsb_icao") {
+    char buf[8];
+    std::snprintf(buf, sizeof(buf), "%06x", adsb_.icao());
+    return buf;
+  }
+  if (key == "adsb_interval_us") {
+    return std::to_string(adsb_.intervalUs());
   }
   if (key == "last_error") {
     return lastError_;

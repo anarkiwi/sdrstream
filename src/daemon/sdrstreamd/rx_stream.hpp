@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sdrstreamd/rx_path.hpp"
+#include "sdrstreamd/data_stream.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -30,7 +30,7 @@ namespace sdrstreamd {
 // idle or the stream stops, since GNU Radio drops tags outside a message's
 // items. Message offsets count items of the radio
 // since the stream was created, so they skip where items were not sent.
-class RxStream : public RxSink {
+class RxStream : public DataStream {
 public:
   static constexpr size_t kQueueDepth = 64;
 
@@ -44,15 +44,17 @@ public:
   const std::string &sink_id() const override { return id_; }
   void offer(const RxChunkPtr &chunk) override;
 
-  void start();
-  void stop();
-  bool started() const;
+  void start() override;
+  void stop() override;
+  bool started() const override;
 
-  const std::vector<std::string> &endpoints() const { return endpoints_; }
-  const std::vector<uint32_t> &channels() const { return channels_; }
-  uint32_t item_size() const;
+  const std::vector<std::string> &endpoints() const override {
+    return endpoints_;
+  }
+  const std::vector<uint32_t> &channels() const override { return channels_; }
+  uint32_t item_size() const override;
   v1::SampleFormat wire_format() const { return wire_format_; }
-  v1::StreamStats stats() const;
+  v1::StreamStats stats() const override;
 
 private:
   struct Item {

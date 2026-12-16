@@ -239,6 +239,39 @@ Each tag is sent once.
 `libsdrstream-client` decodes these and returns reads of
 `{n, eob, timed, time, error}`, with `SEPARATE` channels realigned.
 
+### rtl_tcp
+
+An rtl_tcp stream serves one RX channel as CU8 to any number of rtl_tcp
+clients on `listen` (empty: `0.0.0.0:1234`; port 0 picks one). Each client
+gets the 12-byte header `RTL0`, tuner type, gain count: the tuner type is
+`tuner_type` if set, else the rtlsdr driver's tuner (`E4000` 1, `FC0012` 2,
+`FC0013` 3, `FC2580` 4, `R820T` 5, `R828D` 6), else R820T; the gain count is
+that of the 29-entry R820T gain table. Each client has a 2 MiB send buffer;
+samples that do not fit are dropped for that client and counted.
+
+With `allow_control`, client commands are applied through the same paths as
+session commands, on the radio's ordered queue; otherwise they are read and
+ignored. Each one is reported in an `RtlTcpClient` notice, applied or
+ignored with the reason.
+
+| code | command | applied as |
+|---|---|---|
+| `01` | frequency | `Tune` |
+| `02` | sample rate | `RadioConfigure` rate |
+| `03` | gain mode | `agc` (0 automatic) |
+| `04` | gain, tenths of a dB | `gain`, clamped to the range |
+| `05` | frequency correction | `freq_correction_ppm` |
+| `06` | IF gain (stage << 16 \| tenths) | gain element `IF<stage>`, else `IF` |
+| `08` | RTL AGC | setting `digital_agc` |
+| `09` | direct sampling | setting `direct_samp` |
+| `0a` | offset tuning | setting `offset_tune` |
+| `0d` | gain by index | the R820T table entry as `gain` |
+| `0e` | bias tee | setting `biastee` |
+| `07`, `0b`, `0c` | test mode, crystal frequencies | ignored |
+
+Settings are applied only if the driver lists them (`getSettingInfo`), on
+the device or the channel.
+
 ## sdrstreamctl
 
 The radio is described by a YAML config with the fields of `RadioOpen`,
@@ -256,35 +289,76 @@ channels:
     gain: 49.6
 ```
 
+`-s/--server` (or `SDRSTREAM_SERVER`) is `host:port` or `unix:/path`, before
+or after the command. Radios and streams made by `radio open` and `stream
+create` are `PERSISTENT`; `rx` and `tx` open theirs with `SESSION` lifetime,
+so they are released however the command ends.
+
 | command | does |
 |---|---|
 | `rx` | open, stream and record: SigMF, raw file or stdout |
 | `tx` | open and transmit from SigMF, raw file or stdin |
-| `devices` | enumerate |
-| `radio open\|configure\|close\|info` | radio resources |
-| `tune`, `time get\|set` | |
-| `stream create\|start\|stop\|delete` | data streams |
-| `seq run\|list\|cancel` | sequences and pending commands |
-| `setting\|property\|register\|gpio\|sensor get\|set` | driver access |
-| `status`, `events` | state and notices |
+| `devices [--filter ARGS]` | enumerate |
+| `radio open\|configure [-c FILE] [overrides]` | open or change a radio |
+| `radio close\|info -r ID` | |
+| `tune -r ID FREQ [--channel N] [--at WHEN]` | |
+| `time get\|set -r ID` | device time; `set now --pps` at the next PPS |
+| `stream create ID -r RADIO [--format] [--channels] [--layout] [--socket] [--endpoint] [--tags] \| [--rtltcp HOST:PORT --allow-control]` | |
+| `stream start\|stop\|delete ID` | |
+| `seq run FILE` | a YAML `Sequence`; prints its reply and progress |
+| `pending list`, `pending cancel ID` | timed commands and sequences |
+| `setting\|property\|register\|gpio\|sensor get\|set\|list\|exists -r ID` | driver access |
+| `status`, `events`, `call FILE` | state, notices, raw Requests |
 
-`rx` and `tx` show a progress line: samples, rate, overflows or underflows,
-time remaining. With the server on the same host they use the Unix socket and
-`ipc://` endpoints.
+Overrides: `-r/--radio`, `--driver-args`, `--host-format`, `--freq`,
+`--rate`, `--gain`, `--bandwidth`, `--antenna`, `--setting key=value`, and
+`--channel` (`--channels` for `rx`) choosing the channels they apply to.
+Numbers take SI suffixes (`1090M`, `2.4M`, `100k`). `--at` is `+SECONDS`
+(relative, device clock), `SECONDS` since the epoch (host clock) or `pps`;
+`--clock host|device` overrides.
 
-SigMF: `rx` writes `.sigmf-data` and `.sigmf-meta` with `core:datatype` from
-the wire format (`cf32_le`, `ci16_le`, `ci8`, `cu8`), global fields from the
-radio, a new capture segment at each `rx_time` or `rx_freq` tag, and
-annotations for burst errors. `tx` reads the datatype, sample rate and
-frequency from the metadata unless the config overrides them, and can retune
-at each capture segment's frequency.
+`rx` flags: `--format cf32|cs16|cs8|cu8`, `-o BASE|-` (`--raw` for a raw
+file), `--duration SECONDS` or `--nsamples N`, `--start-at +SECONDS|EPOCH`,
+`--data ENDPOINT`, `--socket push|pub`, `--tags/--no-tags`,
+`--description`, `--author`, `-q`. It opens the radio, creates a tagged
+ZeroMQ PUSH stream and reads it with `libsdrstream-client`. With
+`--start-at` the radio opens with `rx_mode: MANUAL` and a `StreamCommand`
+(`NUM_SAMPS_AND_DONE` for a known length) starts it, device timed where the
+radio has timed streams, else host scheduled. The data endpoint is
+`ipc://` beside the server's socket for a `unix:` server, else
+`tcp://*:0` reached at the server's host; `--data tcp://HOST:PORT` binds
+`tcp://*:PORT` on the server and connects to `HOST:PORT`. A progress line on
+stderr shows samples, rate, errors, drops, elapsed and remaining time. When
+the reader of `-o -` exits, or on Ctrl-C, `rx` finishes the recording and
+exits 0.
+
+SigMF: `rx` writes `BASE.sigmf-data` and `BASE.sigmf-meta`:
+
+| field | from |
+|---|---|
+| `core:datatype` | the wire format (`cf32_le`, `ci16_le`, `ci8`, `cu8`) |
+| `core:sample_rate` | the channel's rate in the `RadioOpen` reply |
+| `core:num_channels` | channels, interleaved, if more than one |
+| `core:hw`, `core:recorder` | driver and hardware key; `sdrstream` |
+| `core:description`, `core:author` | flags |
+| capture `core:frequency` | the reply, then `rx_freq` tags |
+| capture `core:datetime` | `rx_time` converted to UTC with the host-device offset read by `GetTime` at open |
+| annotations | `rx_error` (label the kind) and samples missing from the stream (label `dropped`) |
+
+A capture segment starts at the first sample, at an `rx_time` that does
+not follow on from the previous segment, and at an `rx_freq` change. The
+reader validates strictly: unknown `core:` fields, unsupported datatypes,
+captures out of order or past the data are errors; other namespaces are
+ignored. `tx` reads the datatype, sample rate and frequency from the
+metadata unless the config overrides them, and can retune at each capture
+segment's frequency.
 
 ## Examples
 
 ### dump1090 reading a remote RTL-SDR
 
-dump1090 reads samples from stdin (`--ifile -`), so `sdrstreamctl rx` on the
-decoding host pipes them in.
+dump1090 (FlightAware's) reads samples from stdin (`--ifile - --iformat
+UC8`, 2.4 Msps), so `sdrstreamctl rx` on the decoding host pipes them in.
 
 On the host with the radio:
 
@@ -297,14 +371,27 @@ On the decoding host, with the config above as `adsb.yaml`:
 
 ```bash
 docker run --rm -i -v "$PWD/adsb.yaml:/adsb.yaml:ro" sdrstreamctl \
-    rx -s radio-host:50051 -c /adsb.yaml --format cu8 --data tcp://radio-host:5600 -o - \
+    rx -s radio-host:50051 -c /adsb.yaml --format cu8 --data tcp://radio-host:5600 -o - -q \
   | dump1090 --ifile - --iformat UC8 --lat "$LAT" --lon "$LON" --write-json /dev/shm
 ```
 
-`rx` opens the radio with session lifetime, creates a ZeroMQ PUB stream at
-CU8, subscribes and writes the samples to stdout. When dump1090 exits, the
-pipe closes, the session ends and the radio and stream are released. Gain is
-adjusted from another shell with `sdrstreamctl radio configure`.
+`rx` opens the radio with session lifetime, has the server bind a ZeroMQ
+PUSH stream at CU8 on `tcp://*:5600`, connects to it and writes the samples
+to stdout. When dump1090 exits, the pipe closes, `rx` exits 0, the session
+ends and the radio and stream are released. Gain is adjusted from another
+shell with `sdrstreamctl radio configure -r adsb --gain 40`.
+
+On the radio's own host, with `/run/sdrstream` shared with the server
+container, control uses the Unix socket and samples an `ipc://` endpoint:
+
+```bash
+sdrstreamctl rx -s unix:/run/sdrstream/sdrstream.sock -c adsb.yaml --format cu8 -o - -q \
+  | dump1090 --ifile - --iformat UC8 --write-json /dev/shm
+```
+
+The `dump1090` test stage runs both against `soapy_sim` with
+`signal=adsb`, which transmits DF17 identification and airborne position
+squitters, and checks the aircraft in `aircraft.json`.
 
 ### Recording to SigMF
 
@@ -313,10 +400,12 @@ sdrstreamctl rx -s radio-host:50051 -c b210.yaml --format cs16 \
     --duration 10 --start-at +2 -o capture
 ```
 
-`rx` opens the radio, creates a tagged stream and starts it two seconds ahead
-on the device clock where the radio has one. It writes `capture.sigmf-data`
-(`ci16_le`) and `capture.sigmf-meta`: one capture segment per `rx_time` /
-`rx_freq` tag, annotations for any overflow.
+`rx` opens the radio in `MANUAL` receive mode, creates a tagged stream and
+starts a `NUM_SAMPS_AND_DONE` burst of ten seconds of samples two seconds
+ahead on the device clock where the radio has one. It writes
+`capture.sigmf-data` (`ci16_le`) and `capture.sigmf-meta`: a capture segment
+at the start and at each discontinuous `rx_time` or changed `rx_freq`,
+annotations for any overflow or dropped samples.
 
 ### Transmitting from SigMF
 
@@ -376,10 +465,12 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 |---|---|
 | `deps` | toolchain, gRPC, protobuf, ZeroMQ, SoapySDR, UHD, bladeRF, librtlsdr |
 | `soapy-modules` | SoapyRTLSDR, SoapyUHD, SoapyBladeRF built from pinned tags |
-| `build` | sdrstream, tests, coverage |
+| `build` | sdrstream and its tests; `/out/{server,ctl,sim}` |
+| `check`, `coverage` | unit and end to end tests; line coverage gate |
 | `sdrstream` | server runtime |
 | `sdrstreamctl` | client runtime |
-| `test` | GNU Radio compatibility tests |
+| `grcompat` | GNU Radio ZeroMQ and gr-osmosdr rtl_tcp compatibility tests |
+| `dump1090` | dump1090 decoding `sdrstreamctl rx` from the simulated radio |
 
 ## Testing
 
@@ -391,6 +482,6 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   barriers, driver access and restore, session cleanup, the synchronized
   two-channel start.
 - Compatibility: GNU Radio's ZeroMQ source decoding sdrstream streams with
-  tags, sdrstream decoding a GNU Radio ZeroMQ sink, dump1090 reading from
-  `sdrstreamctl rx`.
+  tags, sdrstream decoding a GNU Radio ZeroMQ sink, gr-osmosdr's rtl_tcp
+  source, dump1090 reading from `sdrstreamctl rx`.
 - Coverage above 85% (gcovr); clang-format LLVM.

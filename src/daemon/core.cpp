@@ -1,6 +1,8 @@
 #include "sdrstreamd/core.hpp"
 
 #include "sdrstream/common/time.hpp"
+#include "sdrstreamd/rtltcp.hpp"
+#include "sdrstreamd/rtltcp_stream.hpp"
 #include "sdrstreamd/rx_path.hpp"
 #include "sdrstreamd/rx_stream.hpp"
 
@@ -490,11 +492,14 @@ std::string Core::radio_for(const v1::Request &req) const {
   }
   std::lock_guard lock(m_);
   const auto it = streams_.find(stream);
-  if (it == streams_.end()) {
-    throw CommandError(v1::Error::NOT_FOUND,
-                       "stream '" + stream + "' not found");
+  if (it != streams_.end()) {
+    return it->second.radio_id;
   }
-  return it->second.radio_id;
+  const auto creating = creating_.find(stream);
+  if (creating != creating_.end()) {
+    return creating->second.first;
+  }
+  throw CommandError(v1::Error::NOT_FOUND, "stream '" + stream + "' not found");
 }
 
 void Core::dispatch_radio(const Ctx &ctx, const v1::Request &req, uint64_t seq,
@@ -513,10 +518,29 @@ void Core::dispatch_radio(const Ctx &ctx, const v1::Request &req, uint64_t seq,
     return;
   }
   ctx.session->use_radio(id);
-  auto task = [this, ctx, req, seq, radio, done] {
+  const bool creating = req.cmd_case() == v1::Request::kStreamCreate;
+  if (creating) {
+    std::lock_guard lock(m_);
+    auto &entry = creating_[req.stream_create().stream_id()];
+    entry.first = id;
+    ++entry.second;
+  }
+  const auto created = [this, req, creating] {
+    if (!creating) {
+      return;
+    }
+    std::lock_guard lock(m_);
+    const auto it = creating_.find(req.stream_create().stream_id());
+    if (it != creating_.end() && --it->second.second == 0) {
+      creating_.erase(it);
+    }
+  };
+  auto task = [this, ctx, req, seq, radio, done, created] {
     run_turn(ctx, req, seq, radio, done);
+    created();
   };
   if (!radio->exec.post(std::move(task))) {
+    created();
     done(error_reply(req.id(), v1::Error::NOT_FOUND,
                      "radio '" + id + "' is closed"));
   }
@@ -871,9 +895,17 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     throw CommandError(v1::Error::UNSUPPORTED,
                        "TX data streams are not implemented yet");
   }
-  if (cmd.transport_case() == v1::StreamCreate::kRtltcp) {
-    throw CommandError(v1::Error::UNSUPPORTED,
-                       "rtl_tcp streams are not implemented yet");
+  const bool rtl = cmd.transport_case() == v1::StreamCreate::kRtltcp;
+  if (rtl) {
+    if (cmd.channels_size() > 1) {
+      throw CommandError(v1::Error::INVALID_ARGUMENT,
+                         "rtl_tcp streams carry one channel");
+    }
+    if (cmd.wire_format() != v1::FORMAT_UNSPECIFIED &&
+        cmd.wire_format() != v1::CU8) {
+      throw CommandError(v1::Error::INVALID_ARGUMENT,
+                         "rtl_tcp streams are always CU8");
+    }
   }
   auto *rx = radio->device->rx_path();
   if (!rx) {
@@ -885,6 +917,9 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   if (chans.empty()) {
     chans = streamer.channels.empty() ? std::vector<uint32_t>{0}
                                       : streamer.channels;
+    if (rtl) {
+      chans.resize(1);
+    }
   }
   std::set<uint32_t> all(streamer.channels.begin(), streamer.channels.end());
   if (std::set<uint32_t>(chans.begin(), chans.end()).size() != chans.size()) {
@@ -909,8 +944,13 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     reopen(radio, sc);
     streamer = rx->streamer();
   }
-  auto stream =
-      std::make_shared<RxStream>(cmd, chans, streamer.format, rx->offset());
+  std::shared_ptr<DataStream> stream;
+  if (rtl) {
+    stream = make_rtltcp(radio, cmd, chans.front());
+  } else {
+    stream =
+        std::make_shared<RxStream>(cmd, chans, streamer.format, rx->offset());
+  }
   {
     std::lock_guard lock(m_);
     if (streams_.count(id)) {
@@ -924,6 +964,7 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     e.lifetime =
         cmd.lifetime() == v1::PERSISTENT ? v1::PERSISTENT : v1::SESSION;
     e.direction = v1::RX;
+    e.rtltcp = rtl;
     streams_[id] = std::move(e);
   }
   rx->attach(stream);
@@ -939,6 +980,103 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   return reply;
 }
 
+std::shared_ptr<DataStream>
+Core::make_rtltcp(const std::shared_ptr<Radio> &radio,
+                  const v1::StreamCreate &cmd, uint32_t channel) {
+  const auto &t = cmd.rtltcp();
+  uint32_t tuner = t.tuner_type();
+  if (tuner == 0) {
+    const auto info = radio->device->info();
+    tuner = rtltcp::tuner_type(info.driver(), info.hardware_key());
+  }
+  RtlTcpStream::Hooks hooks;
+  const auto radio_id = radio->id;
+  const auto stream_id = cmd.stream_id();
+  hooks.client = [this, radio_id, stream_id](const std::string &peer,
+                                             bool connected) {
+    rtltcp_notice(radio_id, stream_id, peer, connected, {});
+  };
+  hooks.command = [this, weak = std::weak_ptr<Radio>(radio), stream_id, channel,
+                   allow = t.allow_control()](const std::string &peer,
+                                              const rtltcp::Command &c) {
+    rtltcp_command(weak, stream_id, channel, allow, peer, c);
+  };
+  return std::make_shared<RtlTcpStream>(stream_id, t.listen(), channel, tuner,
+                                        std::move(hooks));
+}
+
+void Core::rtltcp_notice(const std::string &radio_id,
+                         const std::string &stream_id, const std::string &peer,
+                         bool connected, const std::string &command) {
+  v1::Notice n;
+  n.set_host_time_ns(host_now_ns());
+  n.set_radio_id(radio_id);
+  n.set_stream_id(stream_id);
+  auto *c = n.mutable_rtltcp_client();
+  c->set_peer(peer);
+  c->set_connected(connected);
+  c->set_command(command);
+  bus_.publish(std::move(n));
+}
+
+void Core::rtltcp_command(const std::weak_ptr<Radio> &weak,
+                          const std::string &stream_id, uint32_t channel,
+                          bool allow_control, const std::string &peer,
+                          const rtltcp::Command &cmd) {
+  auto radio = weak.lock();
+  if (!radio) {
+    return;
+  }
+  const auto text = rtltcp::describe(cmd);
+  if (!allow_control) {
+    spdlog::info("stream {}: rtl_tcp {} from {} ignored: control disabled",
+                 stream_id, text, peer);
+    rtltcp_notice(radio->id, stream_id, peer, true,
+                  text + " ignored: control disabled");
+    return;
+  }
+  radio->exec.post([this, weak, stream_id, channel, peer, cmd, text] {
+    auto radio = weak.lock();
+    if (!radio || !radio->device) {
+      return;
+    }
+    std::string result;
+    try {
+      auto info = radio->device->info();
+      auto target = rtltcp::target_from(info, radio->id, channel);
+      for (const bool chan : {false, true}) {
+        v1::DriverAccess list;
+        list.set_radio_id(radio->id);
+        list.set_kind(v1::DriverAccess::SETTING);
+        list.set_op(v1::DriverAccess::LIST);
+        if (chan) {
+          list.set_channel(channel);
+          list.set_direction(v1::RX);
+        }
+        try {
+          const auto names = radio->device->driver_access(list, std::nullopt);
+          auto &into = chan ? target.channel_settings : target.settings;
+          into.insert(names.names().begin(), names.names().end());
+        } catch (const std::exception &) {
+        }
+      }
+      const auto mapped = rtltcp::map_command(cmd, target);
+      if (!mapped.request) {
+        result = text + " ignored: " + mapped.ignored;
+      } else {
+        const auto r = execute(Ctx{}, *mapped.request, radio,
+                               v1::Execution::IMMEDIATE, std::nullopt);
+        result = r.has_error() ? text + " failed: " + r.error().message()
+                               : text + " applied";
+      }
+    } catch (const std::exception &e) {
+      result = text + " failed: " + e.what();
+    }
+    spdlog::info("stream {}: rtl_tcp {} from {}", stream_id, result, peer);
+    rtltcp_notice(radio->id, stream_id, peer, true, result);
+  });
+}
+
 std::size_t Core::started_streams(const std::string &radio_id) const {
   std::lock_guard lock(m_);
   std::size_t n = 0;
@@ -951,7 +1089,7 @@ std::size_t Core::started_streams(const std::string &radio_id) const {
 
 void Core::stream_start(const std::shared_ptr<Radio> &radio,
                         const std::string &id) {
-  std::shared_ptr<RxStream> stream;
+  std::shared_ptr<DataStream> stream;
   {
     std::lock_guard lock(m_);
     const auto it = streams_.find(id);
@@ -985,7 +1123,7 @@ void Core::stream_start(const std::shared_ptr<Radio> &radio,
 
 void Core::stream_stop(const std::shared_ptr<Radio> &radio,
                        const std::string &id) {
-  std::shared_ptr<RxStream> stream;
+  std::shared_ptr<DataStream> stream;
   {
     std::lock_guard lock(m_);
     const auto it = streams_.find(id);
@@ -1012,7 +1150,7 @@ void Core::stream_stop(const std::shared_ptr<Radio> &radio,
 void Core::stream_delete(const std::shared_ptr<Radio> &radio,
                          const std::string &id) {
   stream_stop(radio, id);
-  std::shared_ptr<RxStream> stream;
+  std::shared_ptr<DataStream> stream;
   {
     std::lock_guard lock(m_);
     const auto it = streams_.find(id);
@@ -1455,12 +1593,27 @@ void Core::status_loop() {
       break;
     }
     const auto st = status();
+    std::map<std::string, uint64_t> rtl_commands;
+    {
+      std::lock_guard streams_lock(m_);
+      for (const auto &[id, e] : streams_) {
+        if (e.rtltcp) {
+          rtl_commands[id] =
+              std::static_pointer_cast<RtlTcpStream>(e.stream)->commands();
+        }
+      }
+    }
     std::string streams;
     for (const auto &ss : st.streams()) {
       const auto &x = ss.stats();
       streams += fmt::format(" {}={:.3g}/s items={} drops={} overflows={}",
                              ss.stream_id(), x.items_per_second(), x.items(),
                              x.dropped_messages(), x.overflows());
+      if (const auto it = rtl_commands.find(ss.stream_id());
+          it != rtl_commands.end()) {
+        streams +=
+            fmt::format(" clients={} commands={}", x.clients(), it->second);
+      }
       v1::Notice n;
       n.set_host_time_ns(host_now_ns());
       n.set_radio_id(ss.radio_id());

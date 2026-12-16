@@ -6,6 +6,8 @@ add_library(
   event_bus.cpp
   executor.cpp
   radio_manager.cpp
+  rtltcp.cpp
+  rtltcp_stream.cpp
   rx_path.cpp
   rx_stream.cpp
   scheduler.cpp

@@ -72,7 +72,8 @@ RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX=/usr -DSDRSTREAM_COVERAGE=${SDRSTREAM_COVERAGE} \
     && cmake --build /build \
     && DESTDIR=/out/server cmake --install /build --component server \
-    && DESTDIR=/out/ctl cmake --install /build --component ctl
+    && DESTDIR=/out/ctl cmake --install /build --component ctl \
+    && DESTDIR=/out/sim cmake --install /build --component sim
 COPY --from=uhd /out/ /out/server/
 COPY --from=soapy-modules /out/ /out/server/
 RUN rm -rf /out/server/usr/include /out/server/usr/lib/cmake /out/server/usr/lib/pkgconfig \
@@ -97,11 +98,13 @@ FROM alpine:${ALPINE_VERSION} AS grcompat-deps
 RUN apk add --no-cache \
     black \
     gnuradio \
+    gr-osmosdr \
     py3-numpy \
     py3-pylint \
     py3-pytest \
     py3-pytest-xdist \
-    py3-pyzmq
+    py3-pyzmq \
+    py3-yaml
 ARG PYSAYME_VERSION=0.9.0
 RUN python3 -m venv --system-site-packages /venv \
     && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
@@ -112,16 +115,51 @@ ENV PATH=/venv/bin:$PATH \
     OPENBLAS_NUM_THREADS=2
 
 FROM grcompat-deps AS grcompat
-COPY --from=build /out/ctl.deps /tmp/deps
-RUN apk add --no-cache $(cat /tmp/deps) && rm /tmp/deps
+COPY --from=build /out/ctl.deps /out/server.deps /tmp/
+RUN apk add --no-cache $(cat /tmp/ctl.deps /tmp/server.deps) \
+    && rm /tmp/ctl.deps /tmp/server.deps
+COPY --from=build /out/server/ /
+COPY --from=build /out/sim/ /
 COPY --from=build /out/ctl/ /
 WORKDIR /src/sdrstream
 COPY pyproject.toml ./
 COPY tools tools
 COPY tests/grcompat tests/grcompat
-RUN black --check tests/grcompat tools \
-    && pylint tests/grcompat tools \
+COPY tests/rtltcp_interop tests/rtltcp_interop
+RUN black --check tests/grcompat tests/rtltcp_interop tools \
+    && pylint tests/grcompat tests/rtltcp_interop tools \
     && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider
+
+FROM alpine:${ALPINE_VERSION} AS dump1090-deps
+RUN apk add --no-cache \
+    black \
+    dump1090 \
+    py3-pylint \
+    py3-pytest \
+    py3-pytest-xdist
+ARG PYSAYME_VERSION=0.9.0
+RUN python3 -m venv --system-site-packages /venv \
+    && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
+ENV PATH=/venv/bin:$PATH \
+    HOME=/tmp \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2
+
+FROM dump1090-deps AS dump1090
+COPY --from=build /out/ctl.deps /out/server.deps /tmp/
+RUN apk add --no-cache $(cat /tmp/ctl.deps /tmp/server.deps) \
+    && rm /tmp/ctl.deps /tmp/server.deps
+COPY --from=build /out/server/ /
+COPY --from=build /out/sim/ /
+COPY --from=build /out/ctl/ /
+WORKDIR /src/sdrstream
+COPY pyproject.toml ./
+COPY tests/dump1090 tests/dump1090
+RUN black --check tests/dump1090 \
+    && pylint tests/dump1090 \
+    && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider \
+        tests/dump1090
 
 FROM alpine:${ALPINE_VERSION} AS sdrstream
 COPY --from=build /out/server.deps /tmp/deps

@@ -758,7 +758,7 @@ TEST_F(SimDeviceTest, RegistersGpioAndSensors) {
 
 TEST_F(SimDeviceTest, SettingsRoundTrip) {
   const auto info = dev->getSettingInfo();
-  ASSERT_EQ(info.size(), 10U);
+  ASSERT_EQ(info.size(), 17U);
   for (const auto &arg : info) {
     EXPECT_EQ(dev->readSetting(arg.key).empty(), arg.value.empty()) << arg.key;
   }
@@ -766,7 +766,9 @@ TEST_F(SimDeviceTest, SettingsRoundTrip) {
       {"overflow_every", "4"},   {"self_test", "true"},
       {"pair_skew", "-1"},       {"pair_skew_random", "true"},
       {"skew_seed", "9"},        {"command_delay_us", "5"},
-      {"tx_capture_path", "/x"}, {"last_error", ""}};
+      {"tx_capture_path", "/x"}, {"last_error", ""},
+      {"biastee", "true"},       {"direct_samp", "2"},
+      {"offset_tune", "true"},   {"digital_agc", "true"}};
   for (const auto &[k, v] : values) {
     dev->writeSetting(k, v);
     EXPECT_EQ(dev->readSetting(k), v) << k;
@@ -780,6 +782,7 @@ TEST_F(SimDeviceTest, SettingsRoundTrip) {
   dev->writeSetting("tone_freq", "1e9");
   EXPECT_EQ(std::stod(dev->readSetting("tone_freq")), 1e9);
   EXPECT_THROW(dev->writeSetting("self_test", "maybe"), std::invalid_argument);
+  EXPECT_THROW(dev->writeSetting("direct_samp", "3"), std::invalid_argument);
   EXPECT_THROW(dev->writeSetting("nope", "1"), std::invalid_argument);
   EXPECT_THROW(dev->readSetting("nope"), std::invalid_argument);
 }
