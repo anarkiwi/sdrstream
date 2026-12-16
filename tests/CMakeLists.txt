@@ -1,0 +1,36 @@
+add_executable(
+  sdrstream_tests core_test.cpp e2e_test.cpp executor_scheduler_test.cpp
+                  vendor_log_test.cpp yaml_proto_test.cpp)
+target_link_libraries(sdrstream_tests PRIVATE sdrstreamd_core sdrstreamctl_lib
+                                              GTest::gtest_main)
+target_compile_definitions(
+  sdrstream_tests PRIVATE SDRSTREAMCTL_BIN="$<TARGET_FILE:sdrstreamctl>"
+                          SDRSTREAMD_BIN="$<TARGET_FILE:sdrstreamd>")
+add_dependencies(sdrstream_tests sdrstreamctl sdrstreamd)
+# SoapySDR headers include <ciso646>, which warns under C++20.
+target_compile_options(sdrstream_tests PRIVATE -Wno-cpp)
+
+set(test_env "SOAPY_SDR_PLUGIN_PATH=${SDRSTREAM_SIM_MODULE_DIR}")
+if(TARGET sdrstream_sim)
+  add_dependencies(sdrstream_tests sdrstream_sim)
+endif()
+gtest_discover_tests(
+  sdrstream_tests
+  DISCOVERY_MODE PRE_TEST
+  PROPERTIES ENVIRONMENT "${test_env}" TIMEOUT 120)
+
+if(SDRSTREAM_COVERAGE)
+  find_program(GCOVR gcovr REQUIRED)
+  add_custom_target(
+    coverage
+    COMMAND ${CMAKE_CTEST_COMMAND} --test-dir ${CMAKE_BINARY_DIR}
+            --output-on-failure -j 4
+    COMMAND
+      ${GCOVR} --root ${CMAKE_SOURCE_DIR} --filter ${CMAKE_SOURCE_DIR}/src/
+      --filter ${CMAKE_SOURCE_DIR}/soapy_sim/ --exclude
+      ${CMAKE_SOURCE_DIR}/soapy_sim/tests/ --exclude ${CMAKE_SOURCE_DIR}/tests/
+      --fail-under-line 85 --print-summary ${CMAKE_BINARY_DIR}
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    COMMENT "Running tests and measuring line coverage of src/ and soapy_sim/"
+    USES_TERMINAL)
+endif()

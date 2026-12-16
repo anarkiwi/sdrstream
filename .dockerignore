@@ -1,0 +1,6 @@
+.git
+.claude
+build
+build-*
+out
+.cache

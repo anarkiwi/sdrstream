@@ -1,0 +1,7 @@
+/.claude/worktrees/
+/build/
+/build-*/
+/out/
+/.cache/
+__pycache__/
+*.pyc
