@@ -44,7 +44,8 @@ channels:
     gain: 49.6
 ```
 
-Client:
+Client (`-s` is `host:port` or `unix:/path`; `SDRSTREAM_SERVER` sets the
+default):
 
 ```bash
 alias sdrstreamctl='docker run --rm -i -v "$PWD:/work" -w /work sdrstreamctl'
@@ -52,10 +53,33 @@ alias sdrstreamctl='docker run --rm -i -v "$PWD:/work" -w /work sdrstreamctl'
 sdrstreamctl -s radio-host:50051 devices --filter driver=rtlsdr
 sdrstreamctl -s radio-host:50051 status
 sdrstreamctl -s radio-host:50051 events
+
+# ADS-B into dump1090; the radio is released when dump1090 exits
+sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 \
+    --data tcp://radio-host:5600 -o - -q \
+  | dump1090 --ifile - --iformat UC8 --write-json /dev/shm
+
+# 10 s to capture.sigmf-data / capture.sigmf-meta, starting 2 s ahead
+sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cs16 \
+    --duration 10 --start-at +2 -o capture
+
+# radios and streams that outlive the command
+sdrstreamctl -s radio-host:50051 radio open -c adsb.yaml
+sdrstreamctl -s radio-host:50051 radio configure -r adsb --gain 40
+sdrstreamctl -s radio-host:50051 tune -r adsb 1090.5M --at +1
+sdrstreamctl -s radio-host:50051 stream create s1 -r adsb --format cu8 --rtltcp 0.0.0.0:1234 --allow-control
+sdrstreamctl -s radio-host:50051 stream start s1
+sdrstreamctl -s radio-host:50051 setting list -r adsb
+sdrstreamctl -s radio-host:50051 time get -r adsb
+sdrstreamctl -s radio-host:50051 seq run sequence.yaml
+sdrstreamctl -s radio-host:50051 pending list
+sdrstreamctl -s radio-host:50051 radio close -r adsb
 sdrstreamctl -s radio-host:50051 call requests.yaml   # send Requests in order, print Replies
 ```
 
-`requests.yaml` holds one or more `Request` messages in YAML, e.g.:
+Command line flags (`--freq`, `--rate`, `--gain`, `--antenna`, `--channel`,
+`--setting key=value`, ...) override the config. `requests.yaml` holds one or
+more `Request` messages in YAML, e.g.:
 
 ```yaml
 - id: 1
@@ -75,12 +99,15 @@ Everything builds in Docker (Alpine, `linux/amd64` and `linux/arm64`):
 ```bash
 docker buildx build --target check .                       # build and run tests
 docker buildx build --target coverage .                    # tests with line coverage gate
+docker buildx build --target grcompat .                    # GNU Radio and gr-osmosdr compatibility
+docker buildx build --target dump1090 .                    # dump1090 decoding sdrstreamctl rx
 docker buildx build --target sdrstream -t sdrstream --load .
 docker buildx build --target sdrstreamctl -t sdrstreamctl --load .
 ```
 
 Tests run against `soapy_sim`, a SoapySDR module (`driver=sdrstream_sim`)
-simulating a timed multi-channel radio.
+simulating a timed multi-channel radio, with a tone or (`signal=adsb`)
+Mode S extended squitters.
 
 ## Documentation
 

@@ -6,13 +6,13 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-test = ["numpy", "pyzmq", "pytest", "pytest-xdist", "pysayme"]
+test = ["numpy", "pyzmq", "pyyaml", "pytest", "pytest-xdist", "pysayme"]
 
 [tool.black]
 line-length = 88
 
 [tool.pylint.main]
-source-roots = ["tests/grcompat"]
+source-roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090"]
 jobs = 0
 
 [tool.pylint.format]
@@ -20,13 +20,13 @@ max-line-length = 88
 
 [tool.pylint."messages control"]
 # GNU Radio's pybind11 modules are not introspectable statically.
-extension-pkg-allow-list = ["pmt", "gnuradio"]
+extension-pkg-allow-list = ["pmt", "gnuradio", "osmosdr"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/grcompat"]
+testpaths = ["tests/grcompat", "tests/rtltcp_interop"]
 
 [tool.pysayme]
-roots = ["tests/grcompat", "tools"]
+roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tools"]
 
 [tool.pysayme.exclude]
 "build-*/*" = "local CMake build trees, not project code"

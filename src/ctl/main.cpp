@@ -6,6 +6,9 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+  // A closed output pipe is reported as a failed write, so rx can finish
+  // cleanly when its reader exits.
+  std::signal(SIGPIPE, SIG_IGN);
   sigset_t signals;
   sigemptyset(&signals);
   sigaddset(&signals, SIGINT);

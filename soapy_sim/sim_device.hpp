@@ -1,6 +1,7 @@
 // SoapySDR device simulating a multi-channel timed radio for sdrstream tests.
 #pragma once
 
+#include "sim_adsb.hpp"
 #include "sim_signal.hpp"
 
 #include <SoapySDR/Device.hpp>
@@ -270,6 +271,12 @@ private:
   std::string txCapturePath_;
   double toneOffset_ = 100e3;
   double toneFreq_ = 0.0;
+  std::string signal_ = "tone";
+  bool biasTee_ = false;
+  int directSamp_ = 0;
+  bool offsetTune_ = false;
+  bool digitalAgc_ = false;
+  AdsbSignal adsb_;
   std::string lastError_;
 
   std::map<unsigned, unsigned> registers_;

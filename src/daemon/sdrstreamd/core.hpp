@@ -18,6 +18,10 @@
 
 namespace sdrstreamd {
 
+namespace rtltcp {
+struct Command;
+}
+
 struct CoreOptions {
   BackendRegistry backends = default_backends();
   v1::VendorStatus vendor;
@@ -25,7 +29,7 @@ struct CoreOptions {
   std::chrono::milliseconds status_interval{5000};
 };
 
-class RxStream;
+class DataStream;
 struct SessionState;
 struct SeqFrame;
 struct Restore;
@@ -100,6 +104,17 @@ private:
   void stream_stop(const std::shared_ptr<Radio> &radio, const std::string &id);
   void stream_delete(const std::shared_ptr<Radio> &radio,
                      const std::string &id);
+  std::shared_ptr<DataStream> make_rtltcp(const std::shared_ptr<Radio> &radio,
+                                          const v1::StreamCreate &cmd,
+                                          uint32_t channel);
+  // Apply (or ignore) an rtl_tcp client's command on the radio's executor.
+  void rtltcp_command(const std::weak_ptr<Radio> &radio,
+                      const std::string &stream_id, uint32_t channel,
+                      bool allow_control, const std::string &peer,
+                      const rtltcp::Command &cmd);
+  void rtltcp_notice(const std::string &radio_id, const std::string &stream_id,
+                     const std::string &peer, bool connected,
+                     const std::string &command);
   std::size_t started_streams(const std::string &radio_id) const;
   void stream_notice(const std::string &radio_id, const std::string &stream_id,
                      v1::StreamStateChange::State state);
@@ -130,7 +145,8 @@ private:
   std::vector<std::string> listen_;
   std::map<std::string, std::weak_ptr<SessionState>> sessions_;
   struct StreamEntry {
-    std::shared_ptr<RxStream> stream;
+    std::shared_ptr<DataStream> stream;
+    bool rtltcp = false;
     std::string radio_id;
     std::string session;
     v1::Lifetime lifetime = v1::SESSION;
@@ -138,6 +154,9 @@ private:
     v1::StreamStateChange::State state = v1::StreamStateChange::CREATED;
   };
   std::map<std::string, StreamEntry> streams_;
+  // Streams whose StreamCreate is queued: radio id and how many creates, so
+  // commands for them that follow go to the same radio.
+  std::map<std::string, std::pair<std::string, int>> creating_;
 
   std::mutex status_m_;
   std::condition_variable status_cv_;

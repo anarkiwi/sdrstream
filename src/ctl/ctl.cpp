@@ -55,10 +55,39 @@ void print_yaml(std::ostream &out, const google::protobuf::Message &msg) {
   out.flush();
 }
 
+v1::Reply wait_reply(std::future<v1::Reply> &f) {
+  while (f.wait_for(std::chrono::milliseconds(50)) !=
+         std::future_status::ready) {
+    if (stop_requested()) {
+      throw Interrupted();
+    }
+  }
+  return f.get();
+}
+
+int run_request(Context &ctx, v1::Request req) {
+  auto client = ctx.connect();
+  auto session = client->session();
+  auto f = session->send(std::move(req));
+  const auto reply = wait_reply(f);
+  print_yaml(ctx.out, reply);
+  session->close();
+  if (has_error(reply)) {
+    if (reply.has_error()) {
+      ctx.err << "error: " << v1::Error::Code_Name(reply.error().code()) << ": "
+              << reply.error().message() << "\n";
+    }
+    return 1;
+  }
+  return 0;
+}
+
 int run(int argc, const char *const *argv, std::ostream &out,
         std::ostream &err) {
   CLI::App app{"sdrstreamctl: control an sdrstream server"};
   app.require_subcommand(1);
+  // Global options are also accepted after the subcommand.
+  app.fallthrough();
   Context ctx{.out = out, .err = err, .action = {}};
   app.add_option("-s,--server", ctx.server,
                  "Server: host:port, unix:/path or unix:///path")
@@ -68,6 +97,14 @@ int run(int argc, const char *const *argv, std::ostream &out,
   add_status(app, ctx);
   add_events(app, ctx);
   add_call(app, ctx);
+  add_radio(app, ctx);
+  add_tune(app, ctx);
+  add_time(app, ctx);
+  add_stream(app, ctx);
+  add_seq(app, ctx);
+  add_pending(app, ctx);
+  add_driver_access(app, ctx);
+  add_rx(app, ctx);
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {
@@ -75,6 +112,12 @@ int run(int argc, const char *const *argv, std::ostream &out,
   }
   try {
     return ctx.action();
+  } catch (const UsageError &e) {
+    err << "error: " << e.what() << "\n";
+    return 2;
+  } catch (const Interrupted &) {
+    err << "interrupted\n";
+    return 130;
   } catch (const RpcError &e) {
     err << "error: " << ctx.server << ": " << e.what() << "\n";
   } catch (const std::exception &e) {
