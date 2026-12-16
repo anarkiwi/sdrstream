@@ -1,4 +1,5 @@
 #include "sdrstreamd/soapy_device.hpp"
+#include "sdrstreamd/driver_value.hpp"
 
 #include "sdrstream/common/time.hpp"
 
@@ -26,72 +27,12 @@ int soapy_dir(v1::Direction d) {
 
 v1::Direction proto_dir(int d) { return d == SOAPY_SDR_TX ? v1::TX : v1::RX; }
 
-bool contains(const std::vector<std::string> &v, const std::string &s) {
-  return std::find(v.begin(), v.end(), s) != v.end();
-}
-
 v1::Range to_range(const SoapySDR::Range &r) {
   v1::Range out;
   out.set_min(r.minimum());
   out.set_max(r.maximum());
   out.set_step(r.step());
   return out;
-}
-
-std::string value_string(const v1::Value &v) {
-  switch (v.v_case()) {
-  case v1::Value::kB:
-    return v.b() ? "true" : "false";
-  case v1::Value::kI:
-    return std::to_string(v.i());
-  case v1::Value::kU:
-    return std::to_string(v.u());
-  case v1::Value::kD: {
-    std::ostringstream os;
-    os.precision(17);
-    os << v.d();
-    return os.str();
-  }
-  case v1::Value::kS:
-    return v.s();
-  default:
-    throw CommandError(v1::Error::INVALID_ARGUMENT,
-                       "value must be a bool, number or string");
-  }
-}
-
-uint64_t value_uint(const v1::Value &v) {
-  switch (v.v_case()) {
-  case v1::Value::kB:
-    return v.b() ? 1 : 0;
-  case v1::Value::kI:
-    return static_cast<uint64_t>(v.i());
-  case v1::Value::kU:
-    return v.u();
-  case v1::Value::kD:
-    return static_cast<uint64_t>(v.d());
-  case v1::Value::kS:
-    try {
-      return std::stoull(v.s(), nullptr, 0);
-    } catch (const std::exception &) {
-      break;
-    }
-    break;
-  default:
-    break;
-  }
-  throw CommandError(v1::Error::INVALID_ARGUMENT, "value must be an integer");
-}
-
-v1::DriverAccess::Op op_of(const v1::DriverAccess &cmd) {
-  return cmd.op() == v1::DriverAccess::OP_UNSPECIFIED ? v1::DriverAccess::GET
-                                                      : cmd.op();
-}
-
-void require(bool found, const std::string &what) {
-  if (!found) {
-    throw CommandError(v1::Error::NOT_FOUND, what + " not found");
-  }
 }
 
 void check_soapy(int ret, const std::string &what) {
@@ -147,14 +88,6 @@ void soapy_log(const SoapySDRLogLevel level, const char *message) {
     spdlog::info("soapy: {}", message);
   } else {
     spdlog::debug("soapy: {}", message);
-  }
-}
-
-template <typename F> auto or_default(F f, decltype(f()) fallback) {
-  try {
-    return f();
-  } catch (const std::exception &) {
-    return fallback;
   }
 }
 
@@ -675,7 +608,7 @@ v1::DriverAccessReply SoapyDevice::setting(const v1::DriverAccess &cmd,
     names.push_back(info.key);
   }
   v1::DriverAccessReply r;
-  const auto op = op_of(cmd);
+  const auto op = access_op(cmd);
   if (op == v1::DriverAccess::LIST) {
     for (const auto &n : names) {
       r.add_names(n);
@@ -687,7 +620,7 @@ v1::DriverAccessReply SoapyDevice::setting(const v1::DriverAccess &cmd,
   if (op == v1::DriverAccess::EXISTS) {
     return r;
   }
-  require(found, "setting '" + cmd.name() + "'");
+  require_found(found, "setting '" + cmd.name() + "'");
   if (op == v1::DriverAccess::SET) {
     const auto value = value_string(cmd.value());
     CommandTime ct(dev_, at);
@@ -707,7 +640,7 @@ v1::DriverAccessReply SoapyDevice::reg(const v1::DriverAccess &cmd,
                                        const At &at) {
   const auto ifaces = dev_->listRegisterInterfaces();
   v1::DriverAccessReply r;
-  const auto op = op_of(cmd);
+  const auto op = access_op(cmd);
   if (op == v1::DriverAccess::LIST) {
     for (const auto &n : ifaces) {
       r.add_names(n);
@@ -719,7 +652,7 @@ v1::DriverAccessReply SoapyDevice::reg(const v1::DriverAccess &cmd,
   if (op == v1::DriverAccess::EXISTS) {
     return r;
   }
-  require(found, "register interface '" + cmd.name() + "'");
+  require_found(found, "register interface '" + cmd.name() + "'");
   const auto addr = static_cast<unsigned>(cmd.address());
   if (op == v1::DriverAccess::SET) {
     auto value = static_cast<unsigned>(value_uint(cmd.value()));
@@ -738,7 +671,7 @@ v1::DriverAccessReply SoapyDevice::gpio(const v1::DriverAccess &cmd,
                                         const At &at) {
   const auto banks = dev_->listGPIOBanks();
   v1::DriverAccessReply r;
-  const auto op = op_of(cmd);
+  const auto op = access_op(cmd);
   if (op == v1::DriverAccess::LIST) {
     for (const auto &n : banks) {
       r.add_names(n);
@@ -750,7 +683,7 @@ v1::DriverAccessReply SoapyDevice::gpio(const v1::DriverAccess &cmd,
   if (op == v1::DriverAccess::EXISTS) {
     return r;
   }
-  require(found, "GPIO bank '" + cmd.name() + "'");
+  require_found(found, "GPIO bank '" + cmd.name() + "'");
   if (op == v1::DriverAccess::SET) {
     const auto value = static_cast<unsigned>(value_uint(cmd.value()));
     CommandTime ct(dev_, at);
@@ -773,7 +706,7 @@ v1::DriverAccessReply SoapyDevice::sensor(const v1::DriverAccess &cmd) {
   const auto names =
       chan ? dev_->listSensors(dir, cmd.channel()) : dev_->listSensors();
   v1::DriverAccessReply r;
-  const auto op = op_of(cmd);
+  const auto op = access_op(cmd);
   if (op == v1::DriverAccess::LIST) {
     for (const auto &n : names) {
       r.add_names(n);
@@ -788,7 +721,7 @@ v1::DriverAccessReply SoapyDevice::sensor(const v1::DriverAccess &cmd) {
   if (op == v1::DriverAccess::SET) {
     throw CommandError(v1::Error::INVALID_ARGUMENT, "sensors are read only");
   }
-  require(found, "sensor '" + cmd.name() + "'");
+  require_found(found, "sensor '" + cmd.name() + "'");
   r.mutable_value()->set_s(
       chan ? dev_->readSensor(dir, cmd.channel(), cmd.name())
            : dev_->readSensor(cmd.name()));

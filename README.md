@@ -44,6 +44,9 @@ channels:
     gain: 49.6
 ```
 
+`backend: UHD` drives a USRP through UHD directly (`driver_args` such as
+`type=b200`), adding PPS timing and property tree access.
+
 Client (`-s` is `host:port` or `unix:/path`; `SDRSTREAM_SERVER` sets the
 default):
 
@@ -107,7 +110,7 @@ docker buildx build --target sdrstreamctl -t sdrstreamctl --load .
 
 Tests run against `soapy_sim`, a SoapySDR module (`driver=sdrstream_sim`)
 simulating a timed multi-channel radio, with a tone or (`signal=adsb`)
-Mode S extended squitters.
+Mode S extended squitters, and the UHD backend against a fake USRP.
 
 ## Documentation
 

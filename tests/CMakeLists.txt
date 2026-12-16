@@ -6,6 +6,7 @@ add_executable(
   rx_path_test.cpp
   rx_test.cpp
   soapy_device_test.cpp
+  uhd_device_test.cpp
   vendor_log_test.cpp
   yaml_proto_test.cpp)
 target_include_directories(sdrstream_tests PRIVATE ${CPPZMQ_INCLUDE_DIR})

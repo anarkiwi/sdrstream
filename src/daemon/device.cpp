@@ -1,5 +1,6 @@
 #include "sdrstreamd/device.hpp"
 #include "sdrstreamd/soapy_device.hpp"
+#include "sdrstreamd/uhd_device.hpp"
 
 namespace sdrstreamd {
 
@@ -21,7 +22,7 @@ std::unique_ptr<Device> BackendRegistry::open(const v1::RadioOpen &open) const {
   if (it == factories_.end()) {
     throw CommandError(v1::Error::UNSUPPORTED, "backend " +
                                                    v1::Backend_Name(backend) +
-                                                   " not implemented yet");
+                                                   " is not available");
   }
   auto device = it->second(open);
   if (!device) {
@@ -33,6 +34,7 @@ std::unique_ptr<Device> BackendRegistry::open(const v1::RadioOpen &open) const {
 BackendRegistry default_backends() {
   BackendRegistry reg;
   reg.add(v1::SOAPY, open_soapy);
+  reg.add(v1::UHD, open_uhd);
   return reg;
 }
 

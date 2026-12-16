@@ -70,6 +70,7 @@ TEST(Logging, Levels) {
 
 TEST(Backends, RegistryAndDefaults) {
   EXPECT_TRUE(sdrstreamd::default_backends().has(v1::SOAPY));
+  EXPECT_TRUE(sdrstreamd::default_backends().has(v1::UHD));
   sdrstreamd::BackendRegistry reg;
   EXPECT_FALSE(reg.has(v1::SOAPY));
   v1::RadioOpen open;
@@ -79,7 +80,7 @@ TEST(Backends, RegistryAndDefaults) {
     FAIL();
   } catch (const sdrstreamd::CommandError &e) {
     EXPECT_EQ(e.code(), v1::Error::UNSUPPORTED);
-    EXPECT_STREQ(e.what(), "backend UHD not implemented yet");
+    EXPECT_STREQ(e.what(), "backend UHD is not available");
   }
   reg.add(v1::BACKEND_UNSPECIFIED, [](const v1::RadioOpen &) {
     return std::unique_ptr<sdrstreamd::Device>();

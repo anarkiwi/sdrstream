@@ -2,6 +2,7 @@ add_library(
   sdrstreamd_core STATIC
   core.cpp
   device.cpp
+  driver_value.cpp
   enumerate.cpp
   event_bus.cpp
   executor.cpp
@@ -13,6 +14,8 @@ add_library(
   scheduler.cpp
   server.cpp
   soapy_device.cpp
+  uhd_device.cpp
+  usrp_ops_uhd.cpp
   vendor.cpp)
 target_include_directories(sdrstreamd_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(sdrstreamd_core

@@ -42,7 +42,7 @@ All backends implement one `Device` interface and report `Capabilities`.
   Timed and chained bursts map to `activateStream` flags where the module
   supports them.
 - **UHD** (`backend: UHD`): `multi_usrp` directly, for exact stream modes,
-  timed commands, blocking time readback and the property tree.
+  timed commands, PPS, blocking time readback and the property tree.
 
 ### Soapy capabilities
 
@@ -75,6 +75,52 @@ count without) and `deactivateStream` (`FINISH`: `END_BURST`; `STOP`), with
 `overflow`, `late` and `broken_chain`. Driver access `SETTING` names must be
 listed by `getSettingInfo`; `PROPERTY` is `UNSUPPORTED`.
 
+### UHD backend
+
+The UHD backend calls `multi_usrp`, its streamers and its property tree
+through a one-to-one adapter (`UsrpOps`), so its behaviour is tested
+against a fake radio. It reports every capability but `registers`; `gpio`
+and `sensors` where the motherboard lists any.
+
+- `driver_args` are UHD device arguments (`type=b200,serial=...`); a
+  `backend=` key is dropped. Host formats are `CF32`, `CS16` and `CS8`
+  (`fc32`, `sc16`, `sc8`), with `sc16` on the wire.
+- Channel fields map to the `set_rx_*` / `set_tx_*` calls: frequency through
+  a tune request, overall gain or named gain elements, and, for RX only,
+  `agc`, `dc_offset_auto` and `iq_balance_auto`. `freq_correction_ppm`
+  other than 0 is `UNSUPPORTED`. `settings` keys are property tree paths,
+  written as a `PROPERTY` `SET` would; any other key is `INVALID_ARGUMENT`.
+  `has_agc` is not reported: UHD has no query for it.
+- Device-timed commands run between `set_command_time` and
+  `clear_command_time`; `next_pps` is the last PPS time plus one second.
+  `Tune` reports UHD's `actual_rf` and `actual_dsp` and the centre they
+  give.
+- `StreamCommand` modes are `stream_cmd_t` modes, issued to every channel
+  of the streamer. UHD refuses an untimed start on a streamer of more than
+  one channel, as it cannot align them; there an untimed start is issued
+  100 ms ahead on the device clock, and an untimed chained burst at the
+  device time the previous one ends. `FINISH` is `STOP_CONTINUOUS`, which a
+  radio that chains stream commands (B2xx, N2xx) takes after the burst in
+  progress. An RFNoC radio ends each burst at its count and stops at once
+  on `STOP_CONTINUOUS`, so there `FINISH` issues nothing.
+- `SetChannels` releases the old streamer before making the new one, since
+  UHD sets up the radio for every live streamer when one is made. On B2xx
+  making a streamer resynchronizes the device time, reported as
+  `device_time_rewritten`.
+- `GetTime` and a `DEVICE` barrier read `get_time_now`, a register read
+  through the control path behind every earlier command; `what: PPS` reads
+  the time of the last PPS. `SetTime` sets the time now, or at the next PPS
+  with `at_next_pps` or `what: PPS`.
+- Reads map the metadata's `OVERFLOW`, `LATE_COMMAND`, `BROKEN_CHAIN` and
+  `TIMEOUT` errors to those `rx_error` kinds, and any other to `other`.
+- `PROPERTY`: `LIST` gives the children of a path, `EXISTS` whether it is
+  in the tree; `GET` and `SET` handle `bool`, `int`, `double` and `string`
+  properties, converting a `SET` value to the property's type (other
+  property types are `INVALID_ARGUMENT`). `GPIO` names are `BANK/ATTR`
+  (`FP0/DDR`); a `mask` of 0 sets every bit. `SENSOR` values are typed
+  (`b`, `i`, `d` or `s`), from the motherboard or, with `channel`, that
+  channel. `SETTING` and `REGISTER` are `UNSUPPORTED`.
+
 ## Vendor directory
 
 The server image carries no vendor firmware. Mount a directory at `/vendor`:
@@ -82,7 +128,7 @@ The server image carries no vendor firmware. Mount a directory at `/vendor`:
 | path | used as |
 |---|---|
 | `/vendor/uhd/images` | `UHD_IMAGES_DIR` |
-| `/vendor/bladerf/` | bladeRF FPGA images (`*.rbf`) |
+| `/vendor/bladerf/` | `BLADERF_SEARCH_DIR`: bladeRF FPGA images (`*.rbf`) |
 | `/vendor/soapy/` | appended to `SOAPY_SDR_PLUGIN_PATH` |
 
 What was found is reported in `Status.vendor` and a `VendorStatus` notice.
@@ -178,10 +224,10 @@ the driver where the backend supports it:
 
 | kind | Soapy | UHD |
 |---|---|---|
-| `SETTING` | `readSetting` / `writeSetting` | device args settings |
+| `SETTING` | `readSetting` / `writeSetting` | — |
 | `PROPERTY` | — | property tree path |
 | `REGISTER` | `readRegister` / `writeRegister` | — |
-| `GPIO` | `readGPIO` / `writeGPIO` | `get_gpio_attr` / `set_gpio_attr` |
+| `GPIO` | `readGPIO` / `writeGPIO` | `get_gpio_attr` / `set_gpio_attr`, name `BANK/ATTR` |
 | `SENSOR` | `readSensor` | `get_mboard_sensor` / `get_rx_sensor` |
 
 Ops are `GET`, `SET`, `EXISTS` and `LIST`. Anything a backend cannot do is
@@ -481,6 +527,10 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
   barriers, driver access and restore, session cleanup, the synchronized
   two-channel start.
+- The UHD backend against a fake `UsrpOps`: a two-channel radio with a
+  device clock, command time, timed and chained stream commands, packet
+  metadata and errors, and a property tree, including the synchronized
+  two-channel start through a property.
 - Compatibility: GNU Radio's ZeroMQ source decoding sdrstream streams with
   tags, sdrstream decoding a GNU Radio ZeroMQ sink, gr-osmosdr's rtl_tcp
   source, dump1090 reading from `sdrstreamctl rx`.
