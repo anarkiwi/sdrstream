@@ -1,0 +1,116 @@
+name: publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NAMESPACE: ${{ vars.DOCKER_NAMESPACE || 'anarkiwi' }}
+
+jobs:
+  build:
+    if: github.repository == 'anarkiwi/sdrstream'
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [sdrstream, sdrstreamctl]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.NAMESPACE }}/${{ matrix.image }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: ${{ matrix.image }}
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.NAMESPACE }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+      - name: export digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest='${{ steps.build.outputs.digest }}'
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    needs: build
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [sdrstream, sdrstreamctl]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.NAMESPACE }}/${{ matrix.image }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
+      - name: create manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "--tag=" + .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for d in *; do sources+=("${{ env.NAMESPACE }}/${{ matrix.image }}@sha256:$d"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+      - name: report sizes
+        run: |
+          ref='${{ env.NAMESPACE }}/${{ matrix.image }}:${{ steps.meta.outputs.version }}'
+          docker buildx imagetools inspect "$ref"
+          {
+            echo "### $ref"
+            echo "| platform | compressed |"
+            echo "| --- | --- |"
+            docker buildx imagetools inspect --raw "$ref" \
+              | jq -r '.manifests[] | select(.platform.os == "linux") | "\(.platform.architecture) \(.digest)"' \
+              | while read -r arch digest; do
+                  size=$(docker buildx imagetools inspect --raw "${ref%:*}@$digest" \
+                    | jq '[.layers[].size] | add')
+                  echo "| $arch | $(numfmt --to=si "$size")B |"
+                done
+          } >> "$GITHUB_STEP_SUMMARY"

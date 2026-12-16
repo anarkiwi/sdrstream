@@ -328,7 +328,7 @@ TEST_F(CtlTest, SequencesAndPending) {
                    "--clock", "host"});
   });
   std::string id;
-  const std::regex rid("request_id: ([0-9]+)");
+  const std::regex rid("- request_id: ([0-9]+)");
   for (int i = 0; i < 200 && id.empty(); ++i) {
     r = ctl({"-s", unix_, "pending", "list"});
     std::smatch m;
@@ -629,7 +629,7 @@ TEST_F(CtlTest, RxPipeToAReaderThatExits) {
   EXPECT_TRUE(wait_radios(0));
 }
 
-// rx options for a retried 1 Msps cs16 recording of n samples.
+// rx options for a retried cs16 recording of n samples.
 std::vector<std::string> retry_args(const std::string &server,
                                     const std::string &args, uint64_t n,
                                     const std::string &output) {

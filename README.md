@@ -15,6 +15,12 @@ client, with built-in recording and transmitting to and from SigMF.
 | `sdrstream` | `sdrstreamd`, SoapySDR with RTL-SDR, bladeRF and UHD modules, UHD |
 | `sdrstreamctl` | `sdrstreamctl` only, no driver libraries |
 
+Published for `linux/amd64` and `linux/arm64` as `anarkiwi/sdrstream` and
+`anarkiwi/sdrstreamctl`: `latest` follows `main`, `X.Y.Z` and `X.Y` follow
+`vX.Y.Z` release tags. The examples below use the short local names; use the
+published names or tag them locally
+(`docker tag anarkiwi/sdrstream sdrstream`).
+
 Vendor firmware is not included. Mount a directory at `/vendor`:
 `uhd/images` (UHD FPGA and firmware images), `bladerf/` (FPGA images),
 `soapy/` (extra SoapySDR modules). To fetch UHD images, e.g. for B2xx:
@@ -128,3 +134,4 @@ Mode S extended squitters, and the UHD backend against a fake USRP.
 - [docs/design.md](docs/design.md): architecture, control API, data plane,
   `sdrstreamctl` and worked examples
 - [proto/sdrstream/v1/sdrstream.proto](proto/sdrstream/v1/sdrstream.proto): the gRPC API
+- [docs/release.md](docs/release.md): image publishing and releases
