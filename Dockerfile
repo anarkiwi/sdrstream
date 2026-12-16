@@ -71,9 +71,9 @@ COPY . .
 RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX=/usr -DSDRSTREAM_COVERAGE=${SDRSTREAM_COVERAGE} \
     && cmake --build /build \
-    && DESTDIR=/out/server cmake --install /build --component server \
-    && DESTDIR=/out/ctl cmake --install /build --component ctl \
-    && DESTDIR=/out/sim cmake --install /build --component sim
+    && DESTDIR=/out/server cmake --install /build --strip --component server \
+    && DESTDIR=/out/ctl cmake --install /build --strip --component ctl \
+    && DESTDIR=/out/sim cmake --install /build --strip --component sim
 COPY --from=uhd /out/ /out/server/
 COPY --from=soapy-modules /out/ /out/server/
 RUN rm -rf /out/server/usr/include /out/server/usr/lib/cmake /out/server/usr/lib/pkgconfig \
