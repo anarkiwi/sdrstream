@@ -93,6 +93,36 @@ RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSDRSTREAM_COVERAGE=
     && cmake --build /build \
     && cmake --build /build --target coverage
 
+FROM alpine:${ALPINE_VERSION} AS grcompat-deps
+RUN apk add --no-cache \
+    black \
+    gnuradio \
+    py3-numpy \
+    py3-pylint \
+    py3-pytest \
+    py3-pytest-xdist \
+    py3-pyzmq
+ARG PYSAYME_VERSION=0.9.0
+RUN python3 -m venv --system-site-packages /venv \
+    && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
+ENV PATH=/venv/bin:$PATH \
+    HOME=/tmp \
+    OMP_NUM_THREADS=2 \
+    MKL_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=2
+
+FROM grcompat-deps AS grcompat
+COPY --from=build /out/ctl.deps /tmp/deps
+RUN apk add --no-cache $(cat /tmp/deps) && rm /tmp/deps
+COPY --from=build /out/ctl/ /
+WORKDIR /src/sdrstream
+COPY pyproject.toml ./
+COPY tools tools
+COPY tests/grcompat tests/grcompat
+RUN black --check tests/grcompat tools \
+    && pylint tests/grcompat tools \
+    && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider
+
 FROM alpine:${ALPINE_VERSION} AS sdrstream
 COPY --from=build /out/server.deps /tmp/deps
 RUN apk add --no-cache python3 $(cat /tmp/deps) && rm /tmp/deps

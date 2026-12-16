@@ -25,6 +25,7 @@ struct CoreOptions {
   std::chrono::milliseconds status_interval{5000};
 };
 
+class RxStream;
 struct SessionState;
 struct SeqFrame;
 struct Restore;
@@ -89,6 +90,19 @@ private:
                                       const v1::DriverAccess &cmd,
                                       const At &at);
   void close_radio(const std::shared_ptr<Radio> &radio);
+  std::string radio_for(const v1::Request &req) const;
+  v1::SetChannelsReply reopen(const std::shared_ptr<Radio> &radio,
+                              const v1::SetChannels &cmd);
+  v1::StreamCreateReply stream_create(const Ctx &ctx,
+                                      const std::shared_ptr<Radio> &radio,
+                                      const v1::StreamCreate &cmd);
+  void stream_start(const std::shared_ptr<Radio> &radio, const std::string &id);
+  void stream_stop(const std::shared_ptr<Radio> &radio, const std::string &id);
+  void stream_delete(const std::shared_ptr<Radio> &radio,
+                     const std::string &id);
+  std::size_t started_streams(const std::string &radio_id) const;
+  void stream_notice(const std::string &radio_id, const std::string &stream_id,
+                     v1::StreamStateChange::State state);
   // Run fn on the radio's executor and wait; false if the radio is gone.
   bool run_on(const std::shared_ptr<Radio> &radio, std::function<void()> fn);
   void barrier(const Ctx &ctx, const v1::Request &req, uint64_t seq, Done done);
@@ -115,6 +129,15 @@ private:
   mutable std::mutex m_;
   std::vector<std::string> listen_;
   std::map<std::string, std::weak_ptr<SessionState>> sessions_;
+  struct StreamEntry {
+    std::shared_ptr<RxStream> stream;
+    std::string radio_id;
+    std::string session;
+    v1::Lifetime lifetime = v1::SESSION;
+    v1::Direction direction = v1::RX;
+    v1::StreamStateChange::State state = v1::StreamStateChange::CREATED;
+  };
+  std::map<std::string, StreamEntry> streams_;
 
   std::mutex status_m_;
   std::condition_variable status_cv_;

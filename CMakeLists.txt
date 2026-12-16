@@ -10,7 +10,7 @@ option(SDRSTREAM_COVERAGE "Build with coverage instrumentation" OFF)
 option(SDRSTREAM_TESTS "Build tests" ON)
 
 if(SDRSTREAM_COVERAGE)
-  add_compile_options(--coverage -O0 -g)
+  add_compile_options(--coverage -fprofile-update=atomic -O0 -g)
   add_link_options(--coverage)
 endif()
 
@@ -38,7 +38,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(CLI11)
 
 add_subdirectory(proto)
-foreach(dir src/common src/client src/daemon src/ctl soapy_sim)
+foreach(dir src/common src/wire src/client src/daemon src/ctl src/tools soapy_sim)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
   endif()

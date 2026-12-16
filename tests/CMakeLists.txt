@@ -1,8 +1,17 @@
 add_executable(
-  sdrstream_tests core_test.cpp e2e_test.cpp executor_scheduler_test.cpp
-                  vendor_log_test.cpp yaml_proto_test.cpp)
-target_link_libraries(sdrstream_tests PRIVATE sdrstreamd_core sdrstreamctl_lib
-                                              GTest::gtest_main)
+  sdrstream_tests
+  core_test.cpp
+  e2e_test.cpp
+  executor_scheduler_test.cpp
+  rx_path_test.cpp
+  rx_test.cpp
+  soapy_device_test.cpp
+  vendor_log_test.cpp
+  yaml_proto_test.cpp)
+target_include_directories(sdrstream_tests PRIVATE ${CPPZMQ_INCLUDE_DIR})
+target_link_libraries(
+  sdrstream_tests PRIVATE sdrstreamd_core sdrstreamctl_lib sdrstream_wire
+                          sdrstream_sim_signal PkgConfig::ZMQ GTest::gtest_main)
 target_compile_definitions(
   sdrstream_tests PRIVATE SDRSTREAMCTL_BIN="$<TARGET_FILE:sdrstreamctl>"
                           SDRSTREAMD_BIN="$<TARGET_FILE:sdrstreamd>")
@@ -34,3 +43,4 @@ if(SDRSTREAM_COVERAGE)
     COMMENT "Running tests and measuring line coverage of src/ and soapy_sim/"
     USES_TERMINAL)
 endif()
+add_subdirectory(wire)

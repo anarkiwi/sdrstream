@@ -69,7 +69,8 @@ TEST(Logging, Levels) {
 }
 
 TEST(Backends, RegistryAndDefaults) {
-  auto reg = sdrstreamd::default_backends();
+  EXPECT_TRUE(sdrstreamd::default_backends().has(v1::SOAPY));
+  sdrstreamd::BackendRegistry reg;
   EXPECT_FALSE(reg.has(v1::SOAPY));
   v1::RadioOpen open;
   open.set_backend(v1::UHD);
