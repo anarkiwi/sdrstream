@@ -1,7 +1,10 @@
 #include "sdrstreamd/core.hpp"
 
 #include "sdrstream/common/time.hpp"
+#include "sdrstreamd/rx_path.hpp"
+#include "sdrstreamd/rx_stream.hpp"
 
+#include <spdlog/fmt/ranges.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -142,6 +145,8 @@ const std::string &radio_id_of(const v1::Request &req) {
     return req.driver_access().radio_id();
   case v1::Request::kBarrier:
     return req.barrier().radio_id();
+  case v1::Request::kStreamCreate:
+    return req.stream_create().radio_id();
   default:
     return none;
   }
@@ -312,6 +317,22 @@ void Core::end_session(const SessionPtr &s) {
     std::swap(restores, s->session_restores);
   }
   run_restores(std::move(restores));
+  std::vector<std::pair<std::string, std::string>> owned;
+  {
+    std::lock_guard lock(m_);
+    for (const auto &[id, e] : streams_) {
+      if (e.session == s->id && e.lifetime == v1::SESSION) {
+        owned.emplace_back(id, e.radio_id);
+      }
+    }
+  }
+  for (const auto &[id, radio_id] : owned) {
+    auto radio = radios_.get(radio_id);
+    if (radio) {
+      spdlog::info("session {} ended: deleting stream {}", s->id, id);
+      run_on(radio, [this, radio, id = id] { stream_delete(radio, id); });
+    }
+  }
   for (const auto &radio : radios_.all()) {
     if (radio->owner_session == s->id && radio->lifetime() == v1::SESSION) {
       spdlog::info("session {} ended: closing radio {}", s->id, radio->id);
@@ -341,13 +362,6 @@ void Core::dispatch(const Ctx &ctx, const v1::Request &req, Done done) {
   case v1::Request::CMD_NOT_SET:
     done(error_reply(req.id(), v1::Error::INVALID_ARGUMENT,
                      "request has no command"));
-    return;
-  case v1::Request::kStreamCreate:
-  case v1::Request::kStreamStart:
-  case v1::Request::kStreamStop:
-  case v1::Request::kStreamDelete:
-    done(error_reply(req.id(), v1::Error::UNSUPPORTED,
-                     "data streams are not implemented yet"));
     return;
   default:
     break;
@@ -422,6 +436,21 @@ void Core::dispatch_open(const Ctx &ctx, const v1::Request &req, Done done) {
       auto reply = radio->device->configure(cfg, std::nullopt);
       radio->set_state(reply);
       *r.mutable_configure() = std::move(reply);
+      if (auto *rx = radio->device->rx_path()) {
+        rx->set_notice([this, id = radio->id](v1::Notice n) {
+          n.set_radio_id(id);
+          bus_.publish(std::move(n));
+        });
+        v1::SetChannelsReply sc;
+        for (const auto ch : rx->streamer().channels) {
+          sc.add_channels(ch);
+        }
+        radio->set_channels(v1::RX, sc);
+      }
+      if (req.tags_size() > 0) {
+        radio->device->emit_tags({req.tags().begin(), req.tags().end()},
+                                 std::nullopt);
+      }
       spdlog::info("radio {} opened ({} {})", radio->id,
                    v1::Backend_Name(effective_backend(o.backend())),
                    o.driver_args());
@@ -444,9 +473,39 @@ void Core::dispatch_open(const Ctx &ctx, const v1::Request &req, Done done) {
   });
 }
 
+std::string Core::radio_for(const v1::Request &req) const {
+  std::string stream;
+  switch (req.cmd_case()) {
+  case v1::Request::kStreamStart:
+    stream = req.stream_start().stream_id();
+    break;
+  case v1::Request::kStreamStop:
+    stream = req.stream_stop().stream_id();
+    break;
+  case v1::Request::kStreamDelete:
+    stream = req.stream_delete().stream_id();
+    break;
+  default:
+    return radio_id_of(req);
+  }
+  std::lock_guard lock(m_);
+  const auto it = streams_.find(stream);
+  if (it == streams_.end()) {
+    throw CommandError(v1::Error::NOT_FOUND,
+                       "stream '" + stream + "' not found");
+  }
+  return it->second.radio_id;
+}
+
 void Core::dispatch_radio(const Ctx &ctx, const v1::Request &req, uint64_t seq,
                           Done done) {
-  const auto &id = radio_id_of(req);
+  std::string id;
+  try {
+    id = radio_for(req);
+  } catch (const CommandError &e) {
+    done(error_reply(req.id(), e.code(), e.what()));
+    return;
+  }
   auto radio = radios_.get(id);
   if (!radio) {
     done(error_reply(req.id(), v1::Error::NOT_FOUND,
@@ -615,20 +674,25 @@ v1::Reply Core::execute(const Ctx &ctx, const v1::Request &req,
       dev.stream_command(req.stream_command(), at);
       r.mutable_ok();
       break;
-    case v1::Request::kSetChannels: {
-      const auto &cmd = req.set_channels();
-      auto reply = dev.set_channels(cmd);
-      radio->set_channels(cmd.direction(), reply);
-      v1::Notice n;
-      n.set_radio_id(radio->id);
-      auto *sr = n.mutable_streamer_reopened();
-      sr->set_direction(cmd.direction());
-      *sr->mutable_channels() = reply.channels();
-      *sr->mutable_side_effects() = reply.side_effects();
-      bus_.publish(std::move(n));
-      *r.mutable_set_channels() = std::move(reply);
+    case v1::Request::kSetChannels:
+      *r.mutable_set_channels() = reopen(radio, req.set_channels());
       break;
-    }
+    case v1::Request::kStreamCreate:
+      *r.mutable_stream_create() =
+          stream_create(ctx, radio, req.stream_create());
+      break;
+    case v1::Request::kStreamStart:
+      stream_start(radio, req.stream_start().stream_id());
+      r.mutable_ok();
+      break;
+    case v1::Request::kStreamStop:
+      stream_stop(radio, req.stream_stop().stream_id());
+      r.mutable_ok();
+      break;
+    case v1::Request::kStreamDelete:
+      stream_delete(radio, req.stream_delete().stream_id());
+      r.mutable_ok();
+      break;
     case v1::Request::kGetTime:
       *r.mutable_time() = dev.get_time(req.get_time().what());
       break;
@@ -643,6 +707,9 @@ v1::Reply Core::execute(const Ctx &ctx, const v1::Request &req,
     default:
       throw CommandError(v1::Error::INTERNAL,
                          "not a radio command: " + summary_of(req));
+    }
+    if (req.tags_size() > 0 && radio->device) {
+      radio->device->emit_tags({req.tags().begin(), req.tags().end()}, at);
     }
   } catch (const CommandError &e) {
     r.mutable_error()->set_code(e.code());
@@ -698,6 +765,22 @@ void Core::close_radio(const std::shared_ptr<Radio> &radio) {
   scheduler_.cancel_if(
       [&](const Scheduler::Entry &e) { return e.radio_id == radio->id; },
       "radio closed");
+  std::vector<std::string> ids;
+  {
+    std::lock_guard lock(m_);
+    for (const auto &[id, e] : streams_) {
+      if (e.radio_id == radio->id) {
+        ids.push_back(id);
+      }
+    }
+  }
+  for (const auto &id : ids) {
+    try {
+      stream_delete(radio, id);
+    } catch (const std::exception &e) {
+      spdlog::warn("radio {}: deleting stream {}: {}", radio->id, id, e.what());
+    }
+  }
   if (radio->device) {
     try {
       radio->device->close();
@@ -726,6 +809,227 @@ bool Core::run_on(const std::shared_ptr<Radio> &radio,
   }
   f.wait();
   return true;
+}
+
+v1::SetChannelsReply Core::reopen(const std::shared_ptr<Radio> &radio,
+                                  const v1::SetChannels &cmd) {
+  if (cmd.direction() != v1::TX) {
+    std::set<uint32_t> keep(cmd.channels().begin(), cmd.channels().end());
+    std::lock_guard lock(m_);
+    for (const auto &[id, e] : streams_) {
+      if (e.radio_id != radio->id || e.direction == v1::TX) {
+        continue;
+      }
+      for (const auto ch : e.stream->channels()) {
+        if (!keep.count(ch)) {
+          throw CommandError(v1::Error::FAILED_PRECONDITION,
+                             "stream '" + id + "' uses channel " +
+                                 std::to_string(ch));
+        }
+      }
+    }
+  }
+  auto reply = radio->device->set_channels(cmd);
+  radio->set_channels(cmd.direction(), reply);
+  v1::Notice n;
+  n.set_host_time_ns(host_now_ns());
+  n.set_radio_id(radio->id);
+  auto *sr = n.mutable_streamer_reopened();
+  sr->set_direction(cmd.direction());
+  *sr->mutable_channels() = reply.channels();
+  *sr->mutable_side_effects() = reply.side_effects();
+  bus_.publish(std::move(n));
+  return reply;
+}
+
+void Core::stream_notice(const std::string &radio_id,
+                         const std::string &stream_id,
+                         v1::StreamStateChange::State state) {
+  v1::Notice n;
+  n.set_host_time_ns(host_now_ns());
+  n.set_radio_id(radio_id);
+  n.set_stream_id(stream_id);
+  n.mutable_stream_state()->set_state(state);
+  bus_.publish(std::move(n));
+}
+
+v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
+                                          const std::shared_ptr<Radio> &radio,
+                                          const v1::StreamCreate &cmd) {
+  const auto &id = cmd.stream_id();
+  if (id.empty()) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT, "stream_id is required");
+  }
+  {
+    std::lock_guard lock(m_);
+    if (streams_.count(id)) {
+      throw CommandError(v1::Error::ALREADY_EXISTS,
+                         "stream '" + id + "' already exists");
+    }
+  }
+  if (cmd.direction() == v1::TX) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "TX data streams are not implemented yet");
+  }
+  if (cmd.transport_case() == v1::StreamCreate::kRtltcp) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "rtl_tcp streams are not implemented yet");
+  }
+  auto *rx = radio->device->rx_path();
+  if (!rx) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "radio '" + radio->id + "' has no receive data path");
+  }
+  auto streamer = rx->streamer();
+  std::vector<uint32_t> chans(cmd.channels().begin(), cmd.channels().end());
+  if (chans.empty()) {
+    chans = streamer.channels.empty() ? std::vector<uint32_t>{0}
+                                      : streamer.channels;
+  }
+  std::set<uint32_t> all(streamer.channels.begin(), streamer.channels.end());
+  if (std::set<uint32_t>(chans.begin(), chans.end()).size() != chans.size()) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT, "stream channels repeat");
+  }
+  bool missing = false;
+  for (const auto ch : chans) {
+    missing |= all.insert(ch).second;
+  }
+  if (missing) {
+    if (radio->config.rx_mode() == v1::RadioOpen::MANUAL) {
+      throw CommandError(v1::Error::FAILED_PRECONDITION,
+                         "stream channels are not all in the radio's receive "
+                         "streamer; SetChannels first");
+    }
+    v1::SetChannels sc;
+    sc.set_radio_id(radio->id);
+    sc.set_direction(v1::RX);
+    for (const auto ch : all) {
+      sc.add_channels(ch);
+    }
+    reopen(radio, sc);
+    streamer = rx->streamer();
+  }
+  auto stream =
+      std::make_shared<RxStream>(cmd, chans, streamer.format, rx->offset());
+  {
+    std::lock_guard lock(m_);
+    if (streams_.count(id)) {
+      throw CommandError(v1::Error::ALREADY_EXISTS,
+                         "stream '" + id + "' already exists");
+    }
+    StreamEntry e;
+    e.stream = stream;
+    e.radio_id = radio->id;
+    e.session = ctx.session->id;
+    e.lifetime =
+        cmd.lifetime() == v1::PERSISTENT ? v1::PERSISTENT : v1::SESSION;
+    e.direction = v1::RX;
+    streams_[id] = std::move(e);
+  }
+  rx->attach(stream);
+  stream_notice(radio->id, id, v1::StreamStateChange::CREATED);
+  spdlog::info("radio {}: stream {} created: {}", radio->id, id,
+               fmt::join(stream->endpoints(), " "));
+  v1::StreamCreateReply reply;
+  for (const auto &ep : stream->endpoints()) {
+    reply.add_endpoints(ep);
+  }
+  reply.set_max_packet_samples(static_cast<uint32_t>(streamer.mtu));
+  reply.set_item_size(stream->item_size());
+  return reply;
+}
+
+std::size_t Core::started_streams(const std::string &radio_id) const {
+  std::lock_guard lock(m_);
+  std::size_t n = 0;
+  for (const auto &[id, e] : streams_) {
+    n += e.radio_id == radio_id && e.direction == v1::RX &&
+         e.state == v1::StreamStateChange::STARTED;
+  }
+  return n;
+}
+
+void Core::stream_start(const std::shared_ptr<Radio> &radio,
+                        const std::string &id) {
+  std::shared_ptr<RxStream> stream;
+  {
+    std::lock_guard lock(m_);
+    const auto it = streams_.find(id);
+    if (it == streams_.end()) {
+      throw CommandError(v1::Error::NOT_FOUND, "stream '" + id + "' not found");
+    }
+    if (it->second.state == v1::StreamStateChange::STARTED) {
+      return;
+    }
+    stream = it->second.stream;
+  }
+  const bool first = started_streams(radio->id) == 0;
+  stream->start();
+  if (first && radio->config.rx_mode() != v1::RadioOpen::MANUAL) {
+    v1::StreamCommand sc;
+    sc.set_radio_id(radio->id);
+    sc.set_mode(v1::StreamCommand::START_CONTINUOUS);
+    try {
+      radio->device->stream_command(sc, std::nullopt);
+    } catch (...) {
+      stream->stop();
+      throw;
+    }
+  }
+  {
+    std::lock_guard lock(m_);
+    streams_[id].state = v1::StreamStateChange::STARTED;
+  }
+  stream_notice(radio->id, id, v1::StreamStateChange::STARTED);
+}
+
+void Core::stream_stop(const std::shared_ptr<Radio> &radio,
+                       const std::string &id) {
+  std::shared_ptr<RxStream> stream;
+  {
+    std::lock_guard lock(m_);
+    const auto it = streams_.find(id);
+    if (it == streams_.end()) {
+      throw CommandError(v1::Error::NOT_FOUND, "stream '" + id + "' not found");
+    }
+    if (it->second.state != v1::StreamStateChange::STARTED) {
+      return;
+    }
+    it->second.state = v1::StreamStateChange::STOPPED;
+    stream = it->second.stream;
+  }
+  stream->stop();
+  if (started_streams(radio->id) == 0 &&
+      radio->config.rx_mode() != v1::RadioOpen::MANUAL && radio->device) {
+    v1::StreamCommand sc;
+    sc.set_radio_id(radio->id);
+    sc.set_mode(v1::StreamCommand::STOP);
+    radio->device->stream_command(sc, std::nullopt);
+  }
+  stream_notice(radio->id, id, v1::StreamStateChange::STOPPED);
+}
+
+void Core::stream_delete(const std::shared_ptr<Radio> &radio,
+                         const std::string &id) {
+  stream_stop(radio, id);
+  std::shared_ptr<RxStream> stream;
+  {
+    std::lock_guard lock(m_);
+    const auto it = streams_.find(id);
+    if (it == streams_.end()) {
+      return;
+    }
+    stream = std::move(it->second.stream);
+    streams_.erase(it);
+  }
+  if (radio->device) {
+    if (auto *rx = radio->device->rx_path()) {
+      rx->detach(id);
+    }
+  }
+  stream.reset();
+  stream_notice(radio->id, id, v1::StreamStateChange::DELETED);
+  spdlog::info("radio {}: stream {} deleted", radio->id, id);
 }
 
 Core::RadioResult Core::barrier_on_radio(const std::shared_ptr<Radio> &radio,
@@ -1124,6 +1428,21 @@ v1::Status Core::status() const {
   for (auto &p : pending()) {
     *st.add_pending() = std::move(p);
   }
+  {
+    std::lock_guard lock(m_);
+    for (const auto &[id, e] : streams_) {
+      auto *ss = st.add_streams();
+      ss->set_stream_id(id);
+      ss->set_radio_id(e.radio_id);
+      ss->set_direction(e.direction);
+      ss->set_state(e.state);
+      for (const auto &ep : e.stream->endpoints()) {
+        ss->add_endpoints(ep);
+      }
+      *ss->mutable_stats() = e.stream->stats();
+      ss->set_lifetime(e.lifetime);
+    }
+  }
   *st.mutable_vendor() = options_.vendor;
   return st;
 }
@@ -1136,8 +1455,22 @@ void Core::status_loop() {
       break;
     }
     const auto st = status();
-    spdlog::info("status: sessions={} radios={} pending={}", st.sessions(),
-                 st.radios_size(), st.pending_size());
+    std::string streams;
+    for (const auto &ss : st.streams()) {
+      const auto &x = ss.stats();
+      streams += fmt::format(" {}={:.3g}/s items={} drops={} overflows={}",
+                             ss.stream_id(), x.items_per_second(), x.items(),
+                             x.dropped_messages(), x.overflows());
+      v1::Notice n;
+      n.set_host_time_ns(host_now_ns());
+      n.set_radio_id(ss.radio_id());
+      n.set_stream_id(ss.stream_id());
+      *n.mutable_stats() = x;
+      bus_.publish(std::move(n));
+    }
+    spdlog::info("status: sessions={} radios={} pending={} streams={}{}",
+                 st.sessions(), st.radios_size(), st.pending_size(),
+                 st.streams_size(), streams);
   }
 }
 

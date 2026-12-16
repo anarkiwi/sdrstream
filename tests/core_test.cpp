@@ -137,7 +137,7 @@ TEST_F(CoreTest, InvalidAndUnimplemented) {
        {"stream_create: {stream_id: x, radio_id: a}", "stream_start: {}",
         "stream_stop: {}", "stream_delete: {}"}) {
     EXPECT_EQ(call(s, c, std::string("id: 2\n") + cmd).error().code(),
-              v1::Error::UNSUPPORTED);
+              v1::Error::NOT_FOUND);
   }
   for (const auto *cmd : {"radio_open: {radio_id: a}", "barrier: {}",
                           "sequence: {}", "list_pending: {}", "cancel: {}"}) {
@@ -283,6 +283,28 @@ TEST_F(CoreTest, DeviceTiming) {
            "id: 6\nat: {clock: DEVICE, abs_ns: 1}\ndriver_access: {radio_id: "
            "a, kind: SETTING, op: SET, name: lna, value: {s: '7'}}");
   EXPECT_TRUE(fake_->called("a driver_access SET lna=7 @1"));
+}
+
+TEST_F(CoreTest, RequestTagsGoToTheDevice) {
+  caps("hardware_time: true\ntimed_commands: true");
+  Collector &c = collector();
+  auto s = open(c);
+  call(s, c, "id: 1\ntags: [{key: o}]\nradio_open: {radio_id: a}");
+  EXPECT_TRUE(fake_->called("a tags o"));
+  call(s, c, "id: 2\ntags: [{key: k}, {key: j}]\ntune: {radio_id: a}");
+  EXPECT_TRUE(fake_->called("a tags k j"));
+  call(s, c,
+       "id: 3\nat: {clock: DEVICE, abs_ns: 9}\ntags: [{key: t}]\ntune: "
+       "{radio_id: a}");
+  EXPECT_TRUE(fake_->called("a tags t @9"));
+  auto r = call(s, c,
+                "id: 4\ntags: [{key: bad}]\ndriver_access: {radio_id: a, "
+                "kind: SETTING, name: none}");
+  EXPECT_EQ(r.error().code(), v1::Error::NOT_FOUND);
+  EXPECT_FALSE(fake_->called("a tags bad"));
+  r = call(s, c, "id: 5\nstream_create: {stream_id: x, radio_id: a}");
+  EXPECT_EQ(r.error().code(), v1::Error::UNSUPPORTED);
+  EXPECT_EQ(core_->status().streams_size(), 0);
 }
 
 TEST_F(CoreTest, DeviceTimingFallsBackToHost) {

@@ -203,6 +203,13 @@ public:
   void mark_streams(uint64_t marker) override {
     rec("mark " + std::to_string(marker));
   }
+  void emit_tags(const std::vector<v1::Tag> &tags, const At &at) override {
+    std::string keys;
+    for (const auto &t : tags) {
+      keys += " " + t.key();
+    }
+    rec("tags" + keys + at_text(at));
+  }
   void close() override { rec("close"); }
 
 private:

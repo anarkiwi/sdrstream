@@ -1,0 +1,32 @@
+[project]
+name = "sdrstream-tests"
+version = "0.1.0"
+description = "Python tests and tools for sdrstream"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["numpy", "pyzmq", "pytest", "pytest-xdist", "pysayme"]
+
+[tool.black]
+line-length = 88
+
+[tool.pylint.main]
+source-roots = ["tests/grcompat"]
+jobs = 0
+
+[tool.pylint.format]
+max-line-length = 88
+
+[tool.pylint."messages control"]
+# GNU Radio's pybind11 modules are not introspectable statically.
+extension-pkg-allow-list = ["pmt", "gnuradio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/grcompat"]
+
+[tool.pysayme]
+roots = ["tests/grcompat", "tools"]
+
+[tool.pysayme.exclude]
+"build-*/*" = "local CMake build trees, not project code"

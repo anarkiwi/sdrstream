@@ -8,8 +8,11 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace sdrstreamd {
+
+class RxPath;
 
 namespace v1 = sdrstream::v1;
 
@@ -57,6 +60,15 @@ public:
                                               const At &at) = 0;
   // Insert an sdrstream_marker tag into every data stream of this radio.
   virtual void mark_streams(uint64_t /*marker_id*/) {}
+  // Put a successful request's tags into every data stream of this radio
+  // where the command took effect: at the device time, or with none at the
+  // next sample read.
+  virtual void emit_tags(const std::vector<v1::Tag> & /*tags*/,
+                         const At & /*at*/) {}
+  // The receive data path, where the backend has one. Its reader thread
+  // reads the streamer concurrently with control calls; set_channels and
+  // close pause it first.
+  virtual RxPath *rx_path() { return nullptr; }
   virtual void close() = 0;
 };
 

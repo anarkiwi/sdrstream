@@ -1,4 +1,5 @@
 #include "sdrstreamd/device.hpp"
+#include "sdrstreamd/soapy_device.hpp"
 
 namespace sdrstreamd {
 
@@ -29,6 +30,10 @@ std::unique_ptr<Device> BackendRegistry::open(const v1::RadioOpen &open) const {
   return device;
 }
 
-BackendRegistry default_backends() { return BackendRegistry{}; }
+BackendRegistry default_backends() {
+  BackendRegistry reg;
+  reg.add(v1::SOAPY, open_soapy);
+  return reg;
+}
 
 } // namespace sdrstreamd

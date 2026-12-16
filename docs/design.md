@@ -44,6 +44,37 @@ All backends implement one `Device` interface and report `Capabilities`.
 - **UHD** (`backend: UHD`): `multi_usrp` directly, for exact stream modes,
   timed commands, blocking time readback and the property tree.
 
+### Soapy capabilities
+
+The Soapy API reports hardware time, sensors, GPIO banks and register
+interfaces, but not whether a module honours command time, chained bursts or
+orders a time read behind earlier commands. Those come from a table keyed by
+the module's driver key:
+
+| capability | from |
+|---|---|
+| `hardware_time`, `timed_streams` | `hasHardwareTime()` |
+| `timed_commands` | hardware time and the driver table |
+| `chained_bursts` | the driver table |
+| `device_barrier` | hardware time and the driver table |
+| `registers`, `gpio`, `sensors` | the module lists any |
+| `pps`, `property_tree` | no (UHD backend) |
+
+| driver key | timed commands | chained bursts | device barrier |
+|---|---|---|---|
+| `uhd` | yes | yes | yes |
+| `sdrstream_sim` | yes | yes | yes |
+| any other | no | no | no |
+
+Timed commands set `setHardwareTime(t, "CMD")` around the driver calls.
+Stream commands map to `activateStream` (`START_CONTINUOUS`: no element
+count; `NUM_SAMPS_AND_DONE`: count with `END_BURST`; `NUM_SAMPS_AND_MORE`:
+count without) and `deactivateStream` (`FINISH`: `END_BURST`; `STOP`), with
+`HAS_TIME` when device timed. Reads map `SOAPY_SDR_OVERFLOW`,
+`SOAPY_SDR_TIME_ERROR` and `SOAPY_SDR_STREAM_ERROR` to `rx_error` kinds
+`overflow`, `late` and `broken_chain`. Driver access `SETTING` names must be
+listed by `getSettingInfo`; `PROPERTY` is `UNSUPPORTED`.
+
 ## Vendor directory
 
 The server image carries no vendor firmware. Mount a directory at `/vendor`:
@@ -95,7 +126,12 @@ stream to exactly that point.
   streamers. `rx_mode: AUTO` runs receive while any RX stream is started;
   `MANUAL` leaves it to `StreamCommand`.
 - **Data stream**: `StreamCreate` / `StreamStart` / `StreamStop` /
-  `StreamDelete`. Any number per radio and channel.
+  `StreamDelete`. Any number per radio and channel, on channels of the
+  radio's streamer (by default all of them). In `AUTO` a stream on another
+  channel reopens the streamer with it added; in `MANUAL` it is
+  `FAILED_PRECONDITION`, as is a `SetChannels` dropping a channel a stream
+  uses.
+  Deleting a radio deletes its streams.
 - **Lifetime**: `SESSION` resources are released when the session ends;
   `PERSISTENT` ones remain.
 
@@ -173,9 +209,32 @@ Tags on RX streams:
 | `rx_time` | tuple (uint64 seconds, double fraction) | stream start, every burst start, after any gap |
 | `rx_freq`, `rx_rate` | double | where they change |
 | `rx_eob` | bool | the last sample of a burst |
-| `rx_error` | dict `{kind, time}` | at the point of the error; a message may carry tags and no samples |
+| `rx_error` | dict `{kind, time}` | the first sample after the error, with the `rx_time` that follows it |
 | `sdrstream_marker` | uint64 | where a `mark_streams` barrier was reached |
 | request `tags` | as given | where that command took effect |
+
+A radio has one reader thread for its receive streamer. It counts items from
+the radio's open and hands each driver read, with its tags, to every started
+stream without blocking. Each stream has a bounded queue and a sender
+thread; when the queue is full the read is dropped and counted
+(`dropped_messages`), and the next message sent carries
+`rx_error{kind: overflow}` and `rx_time`. Message offsets count the radio's
+items from the stream's creation, so they skip what a stream did not send.
+A stream that starts mid-stream gets `rx_time`, `rx_rate` and `rx_freq` on
+its first sample. `rx_freq`, `rx_rate` and request tags of a device-timed
+command go on the first sample at or after its time; those of other
+commands, and markers, on the next sample read. `rx_rate` and `rx_freq`
+are per channel: a `SEPARATE` endpoint carries its channel's, an
+`INTERLEAVED` one its first channel's. Without driver timestamps,
+`rx_time` is the host clock's estimate.
+
+GNU Radio's ZeroMQ sources drop tags in messages without items; sdrstream
+attaches tags to the next item, and sends a tags-only message only when the
+stream is idle, which GNU Radio clients do not see. A stream is idle when
+the radio's streamer is stopped, every burst it was asked for has ended, or
+the stream itself is stopped; so `Barrier{mark_streams}` after `STOP`, and
+an `rx_error{late}` with no burst following, still reach sdrstream clients.
+Each tag is sent once.
 
 `libsdrstream-client` decodes these and returns reads of
 `{n, eob, timed, time, error}`, with `SEPARATE` channels realigned.
@@ -287,11 +346,13 @@ and corrects the pairing like this, all through the session:
    - `GetTime` (t_a)
    - `StreamCommand{NUM_SAMPS_AND_DONE, n}` at `{DEVICE, rel_ns: D}`
    - `Barrier{RADIO, DEVICE}` (t_b)
+   - `GetTime` at `{DEVICE, rel_ns: D + n / rate + margin}`, which holds
+     the sequence until the burst has been captured
 
    The barrier's readback goes through the same control path as the stream
    command, so `t_b < t_a + D` confirms the start reached both channels
    before its time. The self-test is switched back off when the sequence
-   ends, and also if the session drops.
+   ends, after the burst, and also if the session drops.
 4. The client reads the burst from the `INTERLEAVED` stream, correlates the
    two channels to find the lag, and delays the early channel by that many
    samples from then on.
