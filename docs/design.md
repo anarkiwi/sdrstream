@@ -1,0 +1,335 @@
+# sdrstream design
+
+sdrstream streams samples between SDRs and the network. `sdrstreamd` owns
+the radios exclusively and runs in a container; clients control it over gRPC
+and move samples over ZeroMQ (GNU Radio compatible) or rtl_tcp.
+`sdrstreamctl` is the command line client, in its own lighter image.
+
+## Components
+
+```
+ sdrstreamctl / application ── gRPC: tcp :50051, unix:///run/sdrstream/sdrstream.sock ─┐
+                                                                                       ▼
+ ┌───────────────────────── sdrstreamd ───────────────────────────────────────────────┐
+ │ Session service ─► per-radio ordered executor ─► Scheduler (host / device timed)   │
+ │        ▲ notices            │                                                       │
+ │        └── EventBus ◄───────┤                                                       │
+ │                             ▼                                                       │
+ │ Radio[id] ── Device backend (Soapy | UHD)                                           │
+ │   ├─ RX reader: one driver streamer, N channels ─► ring buffers ─► sinks             │
+ │   │     sinks: ZMQ PUB/PUSH (tagged or raw) │ rtl_tcp server                         │
+ │   ├─ TX writer ◄─ ZMQ PULL/SUB (tx_time, tx_sob, tx_eob)                             │
+ │   └─ Driver access: settings, property tree, registers, GPIO, sensors                │
+ └────────────────────────────────────────────────────────────────────────────────────┘
+ data: tcp:// or ipc:// (ZeroMQ over a Unix socket)
+```
+
+| piece | what |
+|---|---|
+| `sdrstreamd` | the server; image `sdrstream` |
+| `sdrstreamctl` | the CLI; image `sdrstreamctl`, no driver libraries |
+| `libsdrstream-client` | C++ client library the CLI is built on, for applications and GNU Radio blocks |
+| `soapy_sim` | a SoapySDR module simulating a radio, for tests |
+
+Nothing links GNU Radio. The ZeroMQ framing and PMT tag serialization are
+implemented here and tested against stock GNU Radio.
+
+## Backends
+
+All backends implement one `Device` interface and report `Capabilities`.
+
+- **Soapy** (default): RTL-SDR, bladeRF, UHD and any other SoapySDR module.
+  Timed and chained bursts map to `activateStream` flags where the module
+  supports them.
+- **UHD** (`backend: UHD`): `multi_usrp` directly, for exact stream modes,
+  timed commands, blocking time readback and the property tree.
+
+## Vendor directory
+
+The server image carries no vendor firmware. Mount a directory at `/vendor`:
+
+| path | used as |
+|---|---|
+| `/vendor/uhd/images` | `UHD_IMAGES_DIR` |
+| `/vendor/bladerf/` | bladeRF FPGA images (`*.rbf`) |
+| `/vendor/soapy/` | appended to `SOAPY_SDR_PLUGIN_PATH` |
+
+What was found is reported in `Status.vendor` and a `VendorStatus` notice.
+
+## Control: gRPC
+
+The API is [`proto/sdrstream/v1/sdrstream.proto`](../proto/sdrstream/v1/sdrstream.proto).
+The server listens on TCP and on a Unix domain socket; a client on the same
+host uses the socket, and `ipc://` data endpoints, to avoid TCP entirely.
+
+`Session` is a bidirectional stream. The client sends `Request{id, at, tags,
+cmd}`; the server sends `Event`s: a `Reply` for each request id, and
+`Notice`s it was not asked for (burst errors, stream state, rtl_tcp clients,
+timed commands run, sensor changes, streamer reopened, statistics).
+
+### Ordering
+
+Commands addressed to one radio run strictly in the order received. A
+`Reply` means the driver call has returned. Radios run independently of each
+other.
+
+`Barrier` gives stronger guarantees: later commands in its scope (`RADIO`,
+`SESSION`, `ALL`) wait until every earlier command in scope has reached its
+level:
+
+| level | meaning |
+|---|---|
+| `ACCEPTED` | queued by the server |
+| `ISSUED` | the driver call returned |
+| `DEVICE` | confirmed by a blocking readback through the device's control path (UHD: time read); falls back to `ISSUED`, reported in the reply, where the backend has none |
+
+`include_scheduled` also waits for earlier host-scheduled commands.
+`mark_streams` puts an `sdrstream_marker` tag with the barrier's marker id
+into every data stream of the radios in scope, so a client can drain a
+stream to exactly that point.
+
+### Resources
+
+- **Radio**: `RadioOpen` / `RadioConfigure` / `RadioClose` / `RadioInfo`.
+  Changing the driver, host format or channel set restarts only that radio's
+  streamers. `rx_mode: AUTO` runs receive while any RX stream is started;
+  `MANUAL` leaves it to `StreamCommand`.
+- **Data stream**: `StreamCreate` / `StreamStart` / `StreamStop` /
+  `StreamDelete`. Any number per radio and channel.
+- **Lifetime**: `SESSION` resources are released when the session ends;
+  `PERSISTENT` ones remain.
+
+Replies carry what the driver actually did: `ConfigureReply` the channel
+state and master clock, `TuneReply` the RF and DSP frequencies per channel,
+`SetChannelsReply` the packet size and side effects, `TimeReply` and every
+`Execution` the host time immediately before and after the driver call.
+
+### Device streaming
+
+`StreamCommand` drives the radio's streamer as UHD stream commands do:
+`START_CONTINUOUS`, `NUM_SAMPS_AND_DONE`, `NUM_SAMPS_AND_MORE` (chained),
+`FINISH` (end a chain at its last requested sample) and `STOP`. A command on a
+multi-channel streamer applies to all its channels. `SetChannels` reopens the
+streamer, releasing the old one first, and reports the driver's side effects
+in its reply and a `StreamerReopened` notice.
+
+### Timing
+
+Any `Request` may carry `at = Timing{clock, abs_ns | rel_ns | next_pps}`.
+
+- `DEVICE` on a radio with timed commands: the command is queued on the
+  device and takes effect on the sample.
+- Otherwise the host scheduler runs it at the time, and `Execution.mode`
+  says `HOST_SCHEDULED`.
+- `rel_ns` is relative to the clock read when the command's turn comes, on
+  the server: no network round trip is included.
+
+Pending timed commands are listed with `ListPending` and cancelled with
+`Cancel`. On tagged streams, `rx_time`, `rx_freq` and `rx_rate` mark the
+sample where a change took effect, along with the request's own `tags`.
+
+### Sequences
+
+`Sequence{steps, repeat | forever}` runs its steps back to back on the
+server, so a plan of many short steps does not pay a network round trip per
+step. Each step may carry timing and tags. The reply holds every step's
+reply; repeated sequences report each pass as a `SequenceProgress` notice.
+
+### Driver access
+
+`DriverAccess{kind, op, name, address, mask, value, channel, restore}` reaches
+the driver where the backend supports it:
+
+| kind | Soapy | UHD |
+|---|---|---|
+| `SETTING` | `readSetting` / `writeSetting` | device args settings |
+| `PROPERTY` | — | property tree path |
+| `REGISTER` | `readRegister` / `writeRegister` | — |
+| `GPIO` | `readGPIO` / `writeGPIO` | `get_gpio_attr` / `set_gpio_attr` |
+| `SENSOR` | `readSensor` | `get_mboard_sensor` / `get_rx_sensor` |
+
+Ops are `GET`, `SET`, `EXISTS` and `LIST`. Anything a backend cannot do is
+an `UNSUPPORTED` error; a missing name is `NOT_FOUND`. A `SET` with
+`restore: SEQUENCE_END` or `SESSION_END` writes the previous value back when
+the sequence or session ends, however it ends. rtl_tcp client commands are
+applied through the same paths when the stream allows control.
+
+## Data plane
+
+| transport | direction | format |
+|---|---|---|
+| ZeroMQ PUB / PUSH | RX | GNU Radio `zeromq` sink framing; with `tags`, the pass_tags header and PMT-serialized tags before each message |
+| ZeroMQ SUB / PULL | TX | the same framing from a GNU Radio sink; honours `tx_time`, `tx_sob`, `tx_eob` |
+| rtl_tcp | RX | `RTL0` header, CU8 samples, 5-byte client commands |
+
+Wire formats: `CF32`, `CS16`, `CS8`, `CU8`. Multiple channels are either one
+endpoint per channel with identical offsets and tags (`SEPARATE`) or one
+endpoint with each item holding a sample of every channel (`INTERLEAVED`).
+
+Tags on RX streams:
+
+| key | value | where |
+|---|---|---|
+| `rx_time` | tuple (uint64 seconds, double fraction) | stream start, every burst start, after any gap |
+| `rx_freq`, `rx_rate` | double | where they change |
+| `rx_eob` | bool | the last sample of a burst |
+| `rx_error` | dict `{kind, time}` | at the point of the error; a message may carry tags and no samples |
+| `sdrstream_marker` | uint64 | where a `mark_streams` barrier was reached |
+| request `tags` | as given | where that command took effect |
+
+`libsdrstream-client` decodes these and returns reads of
+`{n, eob, timed, time, error}`, with `SEPARATE` channels realigned.
+
+## sdrstreamctl
+
+The radio is described by a YAML config with the fields of `RadioOpen`,
+parsed strictly into the protobuf message: unknown fields and wrong types are
+errors. Command line flags override fields.
+
+```yaml
+radio_id: adsb
+backend: SOAPY
+driver_args: driver=rtlsdr
+channels:
+  - channel: 0
+    freq: 1090000000
+    rate: 2400000
+    gain: 49.6
+```
+
+| command | does |
+|---|---|
+| `rx` | open, stream and record: SigMF, raw file or stdout |
+| `tx` | open and transmit from SigMF, raw file or stdin |
+| `devices` | enumerate |
+| `radio open\|configure\|close\|info` | radio resources |
+| `tune`, `time get\|set` | |
+| `stream create\|start\|stop\|delete` | data streams |
+| `seq run\|list\|cancel` | sequences and pending commands |
+| `setting\|property\|register\|gpio\|sensor get\|set` | driver access |
+| `status`, `events` | state and notices |
+
+`rx` and `tx` show a progress line: samples, rate, overflows or underflows,
+time remaining. With the server on the same host they use the Unix socket and
+`ipc://` endpoints.
+
+SigMF: `rx` writes `.sigmf-data` and `.sigmf-meta` with `core:datatype` from
+the wire format (`cf32_le`, `ci16_le`, `ci8`, `cu8`), global fields from the
+radio, a new capture segment at each `rx_time` or `rx_freq` tag, and
+annotations for burst errors. `tx` reads the datatype, sample rate and
+frequency from the metadata unless the config overrides them, and can retune
+at each capture segment's frequency.
+
+## Examples
+
+### dump1090 reading a remote RTL-SDR
+
+dump1090 reads samples from stdin (`--ifile -`), so `sdrstreamctl rx` on the
+decoding host pipes them in.
+
+On the host with the radio:
+
+```bash
+docker run -d --name sdrstream --device /dev/bus/usb \
+    -p 50051:50051 -p 5600:5600 sdrstream
+```
+
+On the decoding host, with the config above as `adsb.yaml`:
+
+```bash
+docker run --rm -i -v "$PWD/adsb.yaml:/adsb.yaml:ro" sdrstreamctl \
+    rx -s radio-host:50051 -c /adsb.yaml --format cu8 --data tcp://radio-host:5600 -o - \
+  | dump1090 --ifile - --iformat UC8 --lat "$LAT" --lon "$LON" --write-json /dev/shm
+```
+
+`rx` opens the radio with session lifetime, creates a ZeroMQ PUB stream at
+CU8, subscribes and writes the samples to stdout. When dump1090 exits, the
+pipe closes, the session ends and the radio and stream are released. Gain is
+adjusted from another shell with `sdrstreamctl radio configure`.
+
+### Recording to SigMF
+
+```bash
+sdrstreamctl rx -s radio-host:50051 -c b210.yaml --format cs16 \
+    --duration 10 --start-at +2 -o capture
+```
+
+`rx` opens the radio, creates a tagged stream and starts it two seconds ahead
+on the device clock where the radio has one. It writes `capture.sigmf-data`
+(`ci16_le`) and `capture.sigmf-meta`: one capture segment per `rx_time` /
+`rx_freq` tag, annotations for any overflow.
+
+### Transmitting from SigMF
+
+```bash
+sdrstreamctl tx -s radio-host:50051 -c b210.yaml -i capture --repeat 3 --start-at +1
+```
+
+`tx` reads the datatype, rate and frequency from `capture.sigmf-meta` (the
+config overrides them), opens the radio's TX channel, creates a ZeroMQ PULL
+stream, and sends the samples with `tx_time` on the first and `tx_eob` on
+the last of each repetition.
+
+### A synchronized two-channel start with a self-test skew check
+
+Some two-channel radios can pair their channels one sample apart each time
+the two-channel streamer is opened, and expose a receive self-test (a known
+sequence injected into both channels at once) as a property. A client checks
+and corrects the pairing like this, all through the session:
+
+1. `RadioOpen{backend: UHD, rx_mode: MANUAL, ...}`;
+   `DriverAccess{PROPERTY, EXISTS, name: <self-test path>}` tells it whether
+   the check can run. Without the property the skew is unknown and nothing
+   else changes; radios without the fault skip the check.
+2. `SetChannels{channels: [0, 1]}` reopens the streamer.
+3. One `Sequence`, run on the server:
+   - `DriverAccess{PROPERTY, SET, true, restore: SEQUENCE_END}`
+   - `GetTime` (t_a)
+   - `StreamCommand{NUM_SAMPS_AND_DONE, n}` at `{DEVICE, rel_ns: D}`
+   - `Barrier{RADIO, DEVICE}` (t_b)
+
+   The barrier's readback goes through the same control path as the stream
+   command, so `t_b < t_a + D` confirms the start reached both channels
+   before its time. The self-test is switched back off when the sequence
+   ends, and also if the session drops.
+4. The client reads the burst from the `INTERLEAVED` stream, correlates the
+   two channels to find the lag, and delays the early channel by that many
+   samples from then on.
+5. Each later two-channel burst is the same sequence without the property
+   steps. If a read reports `rx_error{kind: late}`, the client issues
+   `StreamCommand{STOP}` with `Barrier{mark_streams: true}`, drains to the
+   marker, and retries with a larger `D`.
+
+### An application on the same host
+
+An application links `libsdrstream-client`, connects to
+`unix:///run/sdrstream/sdrstream.sock`, and asks for `ipc://` endpoints, so
+control and samples stay off TCP.
+
+## Container images
+
+One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
+`linux/arm64`:
+
+| stage | contents |
+|---|---|
+| `deps` | toolchain, gRPC, protobuf, ZeroMQ, SoapySDR, UHD, bladeRF, librtlsdr |
+| `soapy-modules` | SoapyRTLSDR, SoapyUHD, SoapyBladeRF built from pinned tags |
+| `build` | sdrstream, tests, coverage |
+| `sdrstream` | server runtime |
+| `sdrstreamctl` | client runtime |
+| `test` | GNU Radio compatibility tests |
+
+## Testing
+
+- Unit tests (GoogleTest): framing and PMT encoding, rtl_tcp, format
+  conversion, scheduler, sequences, config parsing, SigMF, channel
+  realignment.
+- End to end against `soapy_sim`: sessions over TCP and the Unix socket,
+  `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
+  barriers, driver access and restore, session cleanup, the synchronized
+  two-channel start.
+- Compatibility: GNU Radio's ZeroMQ source decoding sdrstream streams with
+  tags, sdrstream decoding a GNU Radio ZeroMQ sink, dump1090 reading from
+  `sdrstreamctl rx`.
+- Coverage above 85% (gcovr); clang-format LLVM.

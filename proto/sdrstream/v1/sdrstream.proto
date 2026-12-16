@@ -1,0 +1,710 @@
+// sdrstream control API.
+//
+// A client opens a Session and sends Requests; the server answers each with
+// an Event carrying a Reply for that request id, and also sends Notices it
+// was not asked for. Commands addressed to one radio run strictly in the
+// order they were received. A Reply means the command was handed to the
+// driver (or failed); a Barrier asks for stronger guarantees.
+syntax = "proto3";
+
+package sdrstream.v1;
+
+service SdrStream {
+  // The control channel: ordered requests in, replies and notices out.
+  rpc Session(stream Request) returns (stream Event);
+  // Devices visible to every backend.
+  rpc Enumerate(EnumerateRequest) returns (EnumerateReply);
+  // Server, radio, stream and pending-command state.
+  rpc GetStatus(StatusRequest) returns (Status);
+  // Notices only, without control.
+  rpc WatchEvents(WatchRequest) returns (stream Event);
+}
+
+// ---------------------------------------------------------------- values
+
+// A typed value. Tags carry these into GNU Radio streams as the matching
+// PMT type; driver access uses them for settings and properties.
+message Value {
+  oneof v {
+    bool b = 1;
+    int64 i = 2;
+    uint64 u = 3;
+    double d = 4;
+    string s = 5; // a PMT symbol when used as a tag value
+    bytes raw = 6;
+    Complex c = 7;
+    ValueList tuple = 8;
+    ValueMap dict = 9;
+  }
+}
+
+message Complex {
+  double re = 1;
+  double im = 2;
+}
+
+message ValueList { repeated Value items = 1; }
+
+message ValueMap { map<string, Value> items = 1; }
+
+message Tag {
+  string key = 1;
+  Value value = 2;
+}
+
+// ---------------------------------------------------------------- timing
+
+// When a command runs. Unset means as soon as its turn comes.
+message Timing {
+  enum Clock {
+    CLOCK_UNSPECIFIED = 0;
+    HOST = 1;   // host CLOCK_REALTIME, nanoseconds since the Unix epoch
+    DEVICE = 2; // the radio's hardware clock, nanoseconds
+  }
+  Clock clock = 1;
+  oneof when {
+    int64 abs_ns = 2;
+    // Relative to the clock read when the command's turn comes, on the
+    // server, so no network round trip is included.
+    int64 rel_ns = 3;
+    // The next PPS edge (DEVICE clock only).
+    bool next_pps = 4;
+  }
+}
+
+// How a command was actually run.
+message Execution {
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    IMMEDIATE = 1;
+    HOST_SCHEDULED = 2;
+    DEVICE_TIMED = 3;
+  }
+  Mode mode = 1;
+  // Host time read immediately before and after the driver call.
+  int64 host_before_ns = 2;
+  int64 host_after_ns = 3;
+  // Device time of execution, where the device has a clock.
+  optional int64 device_time_ns = 4;
+}
+
+// ---------------------------------------------------------------- common enums
+
+enum Backend {
+  BACKEND_UNSPECIFIED = 0; // SOAPY
+  SOAPY = 1;
+  UHD = 2;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0; // RX
+  RX = 1;
+  TX = 2;
+}
+
+enum SampleFormat {
+  FORMAT_UNSPECIFIED = 0; // the device's native format
+  CF32 = 1;               // complex float32, 8 bytes a sample
+  CS16 = 2;               // complex int16, 4 bytes a sample
+  CS8 = 3;                // complex int8, 2 bytes a sample
+  CU8 = 4;                // complex uint8 offset 127.5, 2 bytes a sample
+}
+
+enum Lifetime {
+  LIFETIME_UNSPECIFIED = 0; // SESSION
+  SESSION = 1;              // released when the creating session ends
+  PERSISTENT = 2;           // kept until closed or deleted
+}
+
+// ---------------------------------------------------------------- radios
+
+message ChannelConfig {
+  uint32 channel = 1;
+  Direction direction = 2;
+  optional double freq = 3;
+  optional double rate = 4;
+  optional double bandwidth = 5;
+  optional double gain = 6;           // overall gain, dB
+  map<string, double> gains = 7;      // named gain elements, dB
+  optional bool agc = 8;
+  optional string antenna = 9;
+  optional double freq_correction_ppm = 10;
+  optional bool dc_offset_auto = 11;
+  optional bool iq_balance_auto = 12;
+  map<string, string> settings = 13;  // channel driver settings
+}
+
+message RadioOpen {
+  string radio_id = 1;
+  Backend backend = 2;
+  string driver_args = 3; // e.g. "driver=rtlsdr,serial=00000001"
+  SampleFormat format = 4; // host format read from the driver
+  string clock_source = 5;
+  string time_source = 6;
+  repeated ChannelConfig channels = 7;
+  map<string, string> settings = 8;
+  Lifetime lifetime = 9;
+  enum RxMode {
+    RX_MODE_UNSPECIFIED = 0; // AUTO
+    // Receive runs continuously while any RX data stream is started.
+    AUTO = 1;
+    // Receive runs only as StreamCommands ask.
+    MANUAL = 2;
+  }
+  RxMode rx_mode = 10;
+}
+
+message RadioConfigure {
+  string radio_id = 1;
+  repeated ChannelConfig channels = 2;
+  map<string, string> settings = 3;
+  optional string clock_source = 4;
+  optional string time_source = 5;
+  // Changing the format restarts the radio's streamers.
+  SampleFormat format = 6;
+}
+
+message RadioClose { string radio_id = 1; }
+
+message RadioInfoRequest { string radio_id = 1; }
+
+message Range {
+  double min = 1;
+  double max = 2;
+  double step = 3;
+}
+
+message ChannelInfo {
+  uint32 channel = 1;
+  Direction direction = 2;
+  repeated Range freq_ranges = 3;
+  repeated Range rate_ranges = 4;
+  repeated Range bandwidth_ranges = 5;
+  Range gain_range = 6;
+  map<string, Range> gain_elements = 7;
+  repeated string antennas = 8;
+  repeated SampleFormat formats = 9;
+  SampleFormat native_format = 10;
+  double native_full_scale = 11;
+  bool has_agc = 12;
+}
+
+message Capabilities {
+  bool hardware_time = 1;
+  bool timed_commands = 2; // device-timed tune/gain/settings
+  bool timed_streams = 3;  // device-timed StreamCommand
+  bool chained_bursts = 4; // NUM_SAMPS_AND_MORE
+  bool pps = 5;
+  bool property_tree = 6;
+  bool registers = 7;
+  bool gpio = 8;
+  bool sensors = 9;
+  bool device_barrier = 10; // Barrier level DEVICE confirmed by readback
+}
+
+message ChannelState {
+  uint32 channel = 1;
+  Direction direction = 2;
+  double freq = 3;
+  double rate = 4;
+  double bandwidth = 5;
+  double gain = 6;
+  map<string, double> gains = 7;
+  string antenna = 8;
+  bool agc = 9;
+}
+
+message RadioInfoReply {
+  string radio_id = 1;
+  Backend backend = 2;
+  string driver = 3;
+  string hardware_key = 4;
+  map<string, string> hardware_info = 5;
+  Capabilities capabilities = 6;
+  repeated ChannelInfo channels = 7;
+  repeated ChannelState state = 8;
+  double master_clock_rate = 9;
+  repeated string clock_sources = 10;
+  repeated string time_sources = 11;
+  repeated string sensors = 12;
+  repeated string gpio_banks = 13;
+  repeated string register_interfaces = 14;
+}
+
+// Open and Configure answer with what the driver actually set.
+message ConfigureReply {
+  repeated ChannelState state = 1;
+  double master_clock_rate = 2;
+  repeated string restarted_streams = 3;
+}
+
+message Tune {
+  string radio_id = 1;
+  Direction direction = 2;
+  repeated uint32 channels = 3; // empty: every active channel
+  double freq = 4;
+  optional double lo_offset = 5;
+  map<string, string> args = 6;
+}
+
+message TuneResult {
+  uint32 channel = 1;
+  double requested = 2;
+  double actual_rf = 3;
+  double actual_dsp = 4;
+  double centre = 5; // actual_rf - actual_dsp where the driver reports both
+}
+
+message TuneReply { repeated TuneResult results = 1; }
+
+// ---------------------------------------------------------------- device streaming
+
+// Drives the radio's own streamer, as UHD stream commands do. Used with
+// RadioOpen.rx_mode MANUAL; Request.at gives the start time.
+message StreamCommand {
+  string radio_id = 1;
+  Direction direction = 2;
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    START_CONTINUOUS = 1;
+    NUM_SAMPS_AND_DONE = 2; // a burst that ends after num_samples
+    NUM_SAMPS_AND_MORE = 3; // a burst chained to the next request
+    FINISH = 4;             // end a chained burst at its last requested sample
+    STOP = 5;               // stop now; samples in flight are still delivered
+  }
+  Mode mode = 3;
+  uint64 num_samples = 4;
+}
+
+// Reopen the radio's streamer on these channels. The old streamer is
+// released before the new one is made.
+message SetChannels {
+  string radio_id = 1;
+  Direction direction = 2;
+  repeated uint32 channels = 3;
+}
+
+message SetChannelsReply {
+  repeated uint32 channels = 1;
+  uint32 max_packet_samples = 2;
+  // Side effects the driver reported or the backend knows of, e.g.
+  // "device_time_rewritten".
+  repeated string side_effects = 3;
+}
+
+message GetTime {
+  string radio_id = 1;
+  string what = 2; // driver time source name; empty is the default
+}
+
+message SetTime {
+  string radio_id = 1;
+  int64 time_ns = 2;
+  string what = 3;
+  bool at_next_pps = 4;
+}
+
+message TimeReply {
+  int64 device_time_ns = 1;
+  int64 host_before_ns = 2;
+  int64 host_after_ns = 3;
+}
+
+// ---------------------------------------------------------------- data streams
+
+enum ChannelLayout {
+  LAYOUT_UNSPECIFIED = 0; // SEPARATE
+  SEPARATE = 1;           // one endpoint per channel, identical offsets and tags
+  INTERLEAVED = 2;        // one endpoint, each item one sample of every channel
+}
+
+message ZmqTransport {
+  enum Socket {
+    SOCKET_UNSPECIFIED = 0; // PUB for RX, PULL for TX
+    PUB = 1;
+    PUSH = 2;
+    SUB = 3;
+    PULL = 4;
+  }
+  Socket socket = 1;
+  // tcp://, ipc:// endpoints; one per channel for SEPARATE. Binds for
+  // PUB/PUSH; for SUB/PULL, binds unless connect is set.
+  repeated string endpoints = 2;
+  bool connect = 3;
+  // GNU Radio pass_tags framing: header and tags before each message.
+  bool tags = 4;
+  uint32 hwm = 5;
+  uint32 items_per_message = 6; // 0: one driver read per message
+}
+
+message RtlTcpTransport {
+  string listen = 1; // host:port
+  // Apply client commands to the radio. Off: they are read and ignored.
+  bool allow_control = 2;
+  uint32 tuner_type = 3; // header tuner type; 0 picks from the driver
+}
+
+message StreamCreate {
+  string stream_id = 1;
+  string radio_id = 2;
+  Direction direction = 3;
+  repeated uint32 channels = 4;
+  ChannelLayout layout = 5;
+  SampleFormat wire_format = 6; // rtl_tcp is always CU8
+  oneof transport {
+    ZmqTransport zmq = 7;
+    RtlTcpTransport rtltcp = 8;
+  }
+  Lifetime lifetime = 9;
+}
+
+message StreamCreateReply {
+  repeated string endpoints = 1; // as bound, ports resolved
+  uint32 max_packet_samples = 2;
+  uint32 item_size = 3; // bytes per item on the wire
+}
+
+message StreamStart { string stream_id = 1; }
+message StreamStop { string stream_id = 1; }
+message StreamDelete { string stream_id = 1; }
+
+// ---------------------------------------------------------------- driver access
+
+message DriverAccess {
+  string radio_id = 1;
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    SETTING = 1;  // driver setting key (Soapy writeSetting/readSetting)
+    PROPERTY = 2; // property tree path (UHD)
+    REGISTER = 3; // name is the interface, address the register
+    GPIO = 4;     // name is the bank
+    SENSOR = 5;   // read only
+  }
+  Kind kind = 2;
+  enum Op {
+    OP_UNSPECIFIED = 0; // GET
+    GET = 1;
+    SET = 2;
+    EXISTS = 3;
+    LIST = 4;
+  }
+  Op op = 3;
+  // Channel scoped access where the driver has it.
+  optional uint32 channel = 4;
+  Direction direction = 5;
+  string name = 6;
+  uint64 address = 7;
+  uint64 mask = 8;
+  Value value = 9;
+  enum Restore {
+    RESTORE_UNSPECIFIED = 0; // NONE
+    NONE = 1;
+    // Write the previous value back when the enclosing Sequence ends,
+    // however it ends.
+    SEQUENCE_END = 2;
+    // Write the previous value back when the session ends, however it ends.
+    SESSION_END = 3;
+  }
+  Restore restore = 10;
+}
+
+message DriverAccessReply {
+  bool exists = 1;
+  Value value = 2;
+  repeated string names = 3;
+}
+
+// ---------------------------------------------------------------- ordering
+
+// Later commands in scope wait until every earlier command in scope has
+// reached the given level.
+message Barrier {
+  enum Scope {
+    SCOPE_UNSPECIFIED = 0; // RADIO
+    RADIO = 1;
+    SESSION = 2;
+    ALL = 3;
+  }
+  Scope scope = 1;
+  string radio_id = 2;
+  enum Level {
+    LEVEL_UNSPECIFIED = 0; // ISSUED
+    ACCEPTED = 1;          // queued by the server
+    ISSUED = 2;            // the driver call has returned
+    // Confirmed by a blocking readback through the device's control path,
+    // where the backend has one; otherwise ISSUED, and the reply says so.
+    DEVICE = 3;
+  }
+  Level level = 3;
+  // Also wait for earlier host-scheduled commands to run.
+  bool include_scheduled = 4;
+  // Put an sdrstream_marker tag carrying the marker id into every data
+  // stream of the radios in scope, at the point the barrier was reached.
+  bool mark_streams = 5;
+}
+
+message BarrierReply {
+  Barrier.Level reached = 1;
+  optional int64 device_time_ns = 2;
+  int64 host_time_ns = 3;
+  uint64 marker_id = 4;
+}
+
+// Steps run back to back on the server, in order.
+message Sequence {
+  repeated Request steps = 1;
+  uint32 repeat = 2; // 0 or 1: once; N: N times
+  bool forever = 3;  // until cancelled
+  bool continue_on_error = 4;
+}
+
+message SequenceReply {
+  // One reply per step, for a sequence run once. Repeated sequences send
+  // a SequenceProgress notice per pass instead.
+  repeated Reply steps = 1;
+  uint64 passes = 2;
+}
+
+message Cancel { uint64 request_id = 1; }
+
+message ListPending {}
+
+message PendingCommand {
+  uint64 request_id = 1;
+  string session = 2;
+  Timing at = 3;
+  string summary = 4;
+}
+
+message PendingReply { repeated PendingCommand pending = 1; }
+
+// ---------------------------------------------------------------- envelopes
+
+message Request {
+  uint64 id = 1;
+  Timing at = 2;
+  // Emitted into the radio's tagged data streams at the sample where this
+  // command took effect.
+  repeated Tag tags = 3;
+  oneof cmd {
+    RadioOpen radio_open = 10;
+    RadioConfigure radio_configure = 11;
+    RadioClose radio_close = 12;
+    RadioInfoRequest radio_info = 13;
+    Tune tune = 14;
+    StreamCommand stream_command = 15;
+    SetChannels set_channels = 16;
+    GetTime get_time = 17;
+    SetTime set_time = 18;
+    StreamCreate stream_create = 19;
+    StreamStart stream_start = 20;
+    StreamStop stream_stop = 21;
+    StreamDelete stream_delete = 22;
+    DriverAccess driver_access = 23;
+    Barrier barrier = 24;
+    Sequence sequence = 25;
+    Cancel cancel = 26;
+    ListPending list_pending = 27;
+  }
+}
+
+message Error {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    INVALID_ARGUMENT = 1;
+    NOT_FOUND = 2;
+    ALREADY_EXISTS = 3;
+    UNSUPPORTED = 4;
+    FAILED_PRECONDITION = 5;
+    DRIVER_ERROR = 6;
+    LATE = 7;
+    CANCELLED = 8;
+    INTERNAL = 9;
+  }
+  Code code = 1;
+  string message = 2;
+}
+
+message Ok {}
+
+message Reply {
+  uint64 request_id = 1;
+  Execution execution = 2;
+  oneof result {
+    Error error = 10;
+    Ok ok = 11;
+    ConfigureReply configure = 12;
+    RadioInfoReply radio_info = 13;
+    TuneReply tune = 14;
+    SetChannelsReply set_channels = 15;
+    TimeReply time = 16;
+    StreamCreateReply stream_create = 17;
+    DriverAccessReply driver_access = 18;
+    BarrierReply barrier = 19;
+    SequenceReply sequence = 20;
+    PendingReply pending = 21;
+  }
+}
+
+// ---------------------------------------------------------------- notices
+
+message StreamStats {
+  string stream_id = 1;
+  uint64 items = 2;
+  uint64 bytes = 3;
+  double items_per_second = 4;
+  uint64 overflows = 5;
+  uint64 underflows = 6;
+  uint64 dropped_messages = 7;
+  uint32 clients = 8;
+}
+
+message Notice {
+  int64 host_time_ns = 1;
+  optional int64 device_time_ns = 2;
+  string radio_id = 3;
+  string stream_id = 4;
+  oneof kind {
+    StreamStateChange stream_state = 10;
+    BurstError burst_error = 11;
+    RtlTcpClient rtltcp_client = 12;
+    TimedExecuted timed_executed = 13;
+    SequenceProgress sequence_progress = 14;
+    SensorChange sensor = 15;
+    RadioLost radio_lost = 16;
+    VendorStatus vendor = 17;
+    StreamerReopened streamer_reopened = 18;
+    StreamStats stats = 19;
+    LogMessage log = 20;
+  }
+}
+
+message StreamStateChange {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    CREATED = 1;
+    STARTED = 2;
+    STOPPED = 3;
+    DELETED = 4;
+    FAILED = 5;
+  }
+  State state = 1;
+  string reason = 2;
+}
+
+message BurstError {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    OVERFLOW = 1;
+    UNDERFLOW = 2;
+    LATE = 3;
+    BROKEN_CHAIN = 4;
+    TIMEOUT = 5;
+    SEQUENCE = 6;
+    OTHER = 7;
+  }
+  Kind kind = 1;
+  Direction direction = 2;
+  repeated uint32 channels = 3;
+  uint64 count = 4;
+}
+
+message RtlTcpClient {
+  string peer = 1;
+  bool connected = 2;
+  string command = 3; // the last command applied or ignored
+}
+
+message TimedExecuted {
+  uint64 request_id = 1;
+  Execution execution = 2;
+}
+
+message SequenceProgress {
+  uint64 request_id = 1;
+  uint64 passes = 2;
+  repeated Reply last_pass = 3;
+}
+
+message SensorChange {
+  string name = 1;
+  Value value = 2;
+}
+
+message RadioLost { string reason = 1; }
+
+message VendorStatus {
+  string root = 1;
+  map<string, string> found = 2; // what -> path
+}
+
+message StreamerReopened {
+  Direction direction = 1;
+  repeated uint32 channels = 2;
+  repeated string side_effects = 3;
+}
+
+message LogMessage {
+  string level = 1;
+  string message = 2;
+}
+
+message Event {
+  oneof kind {
+    Reply reply = 1;
+    Notice notice = 2;
+  }
+}
+
+// ---------------------------------------------------------------- unary calls
+
+message EnumerateRequest {
+  Backend backend = 1;  // unset: all
+  string filter = 2;    // driver args filter, e.g. "driver=rtlsdr"
+}
+
+message DeviceDescription {
+  Backend backend = 1;
+  map<string, string> args = 2;
+  string label = 3;
+}
+
+message EnumerateReply { repeated DeviceDescription devices = 1; }
+
+message StatusRequest {}
+
+message RadioStatus {
+  string radio_id = 1;
+  Backend backend = 2;
+  string driver_args = 3;
+  repeated ChannelState state = 4;
+  repeated uint32 rx_channels = 5;
+  repeated uint32 tx_channels = 6;
+  bool rx_active = 7;
+  bool tx_active = 8;
+  Lifetime lifetime = 9;
+}
+
+message StreamStatus {
+  string stream_id = 1;
+  string radio_id = 2;
+  Direction direction = 3;
+  StreamStateChange.State state = 4;
+  repeated string endpoints = 5;
+  StreamStats stats = 6;
+  Lifetime lifetime = 7;
+}
+
+message Status {
+  string version = 1;
+  repeated string listen = 2;
+  uint32 sessions = 3;
+  repeated RadioStatus radios = 4;
+  repeated StreamStatus streams = 5;
+  repeated PendingCommand pending = 6;
+  VendorStatus vendor = 7;
+}
+
+message WatchRequest {
+  repeated string radio_ids = 1; // empty: all
+}
