@@ -670,11 +670,15 @@ protected:
 };
 
 TEST_F(SimTxTest, BurstIsCapturedAndAcknowledged) {
+  // A buffer longer than the lead lets every write complete before the burst
+  // starts, so neither a slow host nor the write timeout affects it.
+  const long long lead = 2000000000LL;
+  dev->writeSetting("tx_buffer",
+                    std::to_string(static_cast<long long>(4 * kRate)));
   auto *s = tx();
   dev->activateStream(s);
   const auto data = ramp(3 * kMtu + 10, 0);
-  // Start far enough ahead that a slow host cannot starve the burst.
-  const long long start = dev->getHardwareTime() + 2000000000LL;
+  const long long start = dev->getHardwareTime() + lead;
   size_t sent = 0;
   while (sent < data.size() / 2) {
     const void *buf = data.data() + 2 * sent;
