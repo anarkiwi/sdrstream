@@ -557,6 +557,8 @@ message StreamStats {
   uint64 underflows = 6;
   uint64 dropped_messages = 7;
   uint32 clients = 8;
+  uint64 late = 9;   // TX: bursts the device reported late and dropped
+  uint64 bursts = 10; // TX: bursts the device acknowledged as sent
 }
 
 message Notice {
@@ -576,6 +578,7 @@ message Notice {
     StreamerReopened streamer_reopened = 18;
     StreamStats stats = 19;
     LogMessage log = 20;
+    BurstAck burst_ack = 21;
   }
 }
 
@@ -607,6 +610,14 @@ message BurstError {
   Direction direction = 2;
   repeated uint32 channels = 3;
   uint64 count = 4;
+}
+
+// A transmit burst ended on the device: every sample up to its end of
+// burst was sent. Notice.device_time_ns is the time just after its last
+// sample, where the driver reports it.
+message BurstAck {
+  Direction direction = 1;
+  repeated uint32 channels = 2;
 }
 
 message RtlTcpClient {

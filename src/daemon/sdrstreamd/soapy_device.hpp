@@ -2,6 +2,7 @@
 
 #include "sdrstreamd/device.hpp"
 #include "sdrstreamd/rx_path.hpp"
+#include "sdrstreamd/tx_path.hpp"
 
 #include <memory>
 #include <string>
@@ -35,7 +36,7 @@ std::string soapy_format(v1::SampleFormat format);
 v1::SampleFormat from_soapy_format(const std::string &name);
 
 // A radio driven through SoapySDR.
-class SoapyDevice : public Device, private RxSource {
+class SoapyDevice : public Device, private RxSource, private TxTarget {
 public:
   explicit SoapyDevice(const v1::RadioOpen &open);
   ~SoapyDevice() override;
@@ -55,12 +56,18 @@ public:
   void mark_streams(uint64_t marker_id) override;
   void emit_tags(const std::vector<v1::Tag> &tags, const At &at) override;
   RxPath *rx_path() override { return &rx_; }
+  TxPath *tx_path() override { return &tx_; }
   void close() override;
 
 private:
   RxRead read(void *const *buffs, size_t max, int64_t timeout_us) override;
+  TxWrite write(const void *const *buffs, size_t n, const TxMeta &meta,
+                int64_t timeout_us) override;
+  TxStatus status(int64_t timeout_us) override;
 
   std::vector<std::string> open_rx(const std::vector<uint32_t> &channels);
+  std::vector<std::string> open_tx(const std::vector<uint32_t> &channels);
+  void close_tx();
   std::vector<uint32_t> default_rx_channels() const;
   void check_channel(int dir, uint32_t channel) const;
   void apply_channel(const v1::ChannelConfig &c, const At &at);
@@ -81,7 +88,9 @@ private:
   bool rx_continuous_ = false;
   SoapySDR::Stream *tx_stream_ = nullptr;
   std::vector<uint32_t> tx_channels_;
+  size_t tx_mtu_ = 0;
   RxPath rx_;
+  TxPath tx_;
 };
 
 std::unique_ptr<Device> open_soapy(const v1::RadioOpen &open);

@@ -1,6 +1,7 @@
 add_executable(
   sdrstream_wire_tests pmt_test.cpp message_test.cpp convert_test.cpp
-                       stream_reader_test.cpp zmqtool_test.cpp)
+                       stream_reader_test.cpp stream_writer_test.cpp
+                       zmqtool_test.cpp)
 target_include_directories(sdrstream_wire_tests PRIVATE ${CPPZMQ_INCLUDE_DIR})
 target_link_libraries(
   sdrstream_wire_tests PRIVATE sdrstream_wire sdrstream-client

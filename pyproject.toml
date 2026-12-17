@@ -24,6 +24,7 @@ extension-pkg-allow-list = ["pmt", "gnuradio", "osmosdr"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/grcompat", "tests/rtltcp_interop"]
+pythonpath = ["tests/grcompat"]
 
 [tool.pysayme]
 roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]

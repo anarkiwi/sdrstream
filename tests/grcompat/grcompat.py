@@ -8,9 +8,12 @@ import time
 
 import numpy as np
 import pmt
+import yaml
 from gnuradio import blocks, gr
 
 ZMQTOOL = os.environ.get("SDRSTREAM_ZMQTOOL") or shutil.which("sdrstream-zmqtool")
+SDRSTREAMD = os.environ.get("SDRSTREAMD") or shutil.which("sdrstreamd")
+SDRSTREAMCTL = os.environ.get("SDRSTREAMCTL") or shutil.which("sdrstreamctl")
 
 # Per format: numpy scalar dtype, GNU Radio scalar size and vector sink.
 FORMATS = {
@@ -102,3 +105,39 @@ def run_until(tb, done, timeout=20.0):
         tb.stop()
         tb.wait()
     return done()
+
+
+def ctl_call(server, yaml_text):
+    """Send requests with sdrstreamctl call; the replies."""
+    assert SDRSTREAMCTL, "sdrstreamctl not found"
+    proc = subprocess.run(
+        [SDRSTREAMCTL, "-s", server, "call", "--timeout", "30", "-"],
+        input=yaml_text,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return [doc for doc in yaml.safe_load_all(proc.stdout) if doc]
+
+
+def sdrstreamd(tmp_path):
+    """Run an sdrstreamd on a Unix socket in tmp_path, yielding its address
+    for sdrstreamctl; for a pytest fixture."""
+    assert SDRSTREAMD, "sdrstreamd not found"
+    sock = tmp_path / "sdrstream.sock"
+    # pylint: disable-next=consider-using-with
+    proc = subprocess.Popen(
+        [SDRSTREAMD, "--unix", str(sock), "--status-interval", "0"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 20
+    while not sock.exists() and time.monotonic() < deadline:
+        assert proc.poll() is None, "sdrstreamd exited"
+        time.sleep(0.05)
+    assert sock.exists(), "sdrstreamd did not start"
+    yield f"unix:{sock}"
+    proc.terminate()
+    proc.wait(timeout=30)

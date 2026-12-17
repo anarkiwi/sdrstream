@@ -1,6 +1,6 @@
 #pragma once
 
-#include "sdrstreamd/rx_path.hpp"
+#include "sdrstream/v1/sdrstream.pb.h"
 
 #include <cstdint>
 #include <string>
@@ -8,10 +8,14 @@
 
 namespace sdrstreamd {
 
-// A receive data stream as the server manages it: a sink of one radio's
-// reader that sends a subset of its channels somewhere.
-class DataStream : public RxSink {
+namespace v1 = sdrstream::v1;
+
+// A data stream as the server manages it: samples of a subset of one
+// radio's channels, sent somewhere (receive) or taken from somewhere
+// (transmit).
+class DataStream {
 public:
+  virtual ~DataStream() = default;
   virtual void start() = 0;
   virtual void stop() = 0;
   virtual bool started() const = 0;

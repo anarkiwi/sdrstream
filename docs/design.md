@@ -76,6 +76,13 @@ count without) and `deactivateStream` (`FINISH`: `END_BURST`; `STOP`), with
 `overflow`, `late` and `broken_chain`. Driver access `SETTING` names must be
 listed by `getSettingInfo`; `PROPERTY` is `UNSUPPORTED`.
 
+Transmit writes map burst flags to `writeStream` flags (`HAS_TIME` with the
+time on a burst's first write, `END_BURST` on its last), and
+`readStreamStatus` to transmit reports: 0 with `END_BURST` is a burst
+acknowledgement, `SOAPY_SDR_UNDERFLOW` an underflow, `SOAPY_SDR_TIME_ERROR`
+a late burst, `SOAPY_SDR_CORRUPTION` a sequence error, other errors
+`other`; a module that returns `SOAPY_SDR_NOT_SUPPORTED` gives no reports.
+
 ### UHD backend
 
 The UHD backend calls `multi_usrp`, its streamers and its property tree
@@ -114,6 +121,13 @@ and `sensors` where the motherboard lists any.
   with `at_next_pps` or `what: PPS`.
 - Reads map the metadata's `OVERFLOW`, `LATE_COMMAND`, `BROKEN_CHAIN` and
   `TIMEOUT` errors to those `rx_error` kinds, and any other to `other`.
+- Transmit sends set `tx_metadata_t` `start_of_burst`, `end_of_burst` and
+  `time_spec`; an untimed burst start on more than one channel is timed
+  100 ms ahead, as for receive. `recv_async_msg` events map to transmit
+  reports: `BURST_ACK` an acknowledgement, `UNDERFLOW` and
+  `UNDERFLOW_IN_PACKET` an underflow, `TIME_ERROR` a late burst,
+  `SEQ_ERROR` and `SEQ_ERROR_IN_BURST` a sequence error, any other
+  `other`.
 - `PROPERTY`: `LIST` gives the children of a path, `EXISTS` whether it is
   in the tree; `GET` and `SET` handle `bool`, `int`, `double` and `string`
   properties, converting a `SET` value to the property's type (other
@@ -155,8 +169,9 @@ permission denied, server gone) resolves every outstanding request with a
 
 `Session` is a bidirectional stream. The client sends `Request{id, at, tags,
 cmd}`; the server sends `Event`s: a `Reply` for each request id, and
-`Notice`s it was not asked for (burst errors, stream state, rtl_tcp clients,
-timed commands run, sensor changes, streamer reopened, statistics).
+`Notice`s it was not asked for (burst errors and transmit burst
+acknowledgements, stream state, rtl_tcp clients, timed commands run, sensor
+changes, streamer reopened, statistics).
 
 ### Ordering
 
@@ -191,6 +206,7 @@ stream to exactly that point.
   channel reopens the streamer with it added; in `MANUAL` it is
   `FAILED_PRECONDITION`, as is a `SetChannels` dropping a channel a stream
   uses.
+  Transmit streams are described under [Transmit](#transmit).
   Deleting a radio deletes its streams.
 - **Lifetime**: `SESSION` resources are released when the session ends;
   `PERSISTENT` ones remain.
@@ -298,6 +314,48 @@ Each tag is sent once.
 
 `libsdrstream-client` decodes these and returns reads of
 `{n, eob, timed, time, error}`, with `SEPARATE` channels realigned.
+`StreamWriter` encodes them for transmit streams: `send(channels, n,
+BurstMeta{sob, eob, time_ns, tags})` converts from the caller's format, puts
+`tx_time` and `tx_sob` on the first sample and `tx_eob` on the last, and
+blocks up to a timeout when the socket's high water mark is reached.
+
+### Transmit
+
+`StreamCreate{direction: TX}` takes samples on a ZeroMQ `PULL` (default) or
+`SUB` socket, bound (default) or connected with `connect`, in GNU Radio sink
+framing with `tags`, in `wire_format` (default the host format): one
+endpoint per channel aligned by offset (`SEPARATE`) or one `INTERLEAVED`
+endpoint. Channels default to the radio's open transmit streamer, else its
+configured TX channels, else 0. Transmit does not depend on `rx_mode`.
+
+A radio has one transmit writer thread and a bounded queue of chunks, fed by
+a receiver thread per stream that decodes the stream and converts it to the
+host format. A full queue blocks the receiver, so the sender sees the
+socket's back-pressure. One transmit stream per radio may be started at a
+time (`FAILED_PRECONDITION` otherwise); starting it reopens the streamer on
+its channels if they differ. Tags are honoured as gr-uhd's `usrp_sink`
+does:
+
+| tag | effect |
+|---|---|
+| `tx_sob` | starts a burst |
+| `tx_time` | tuple (uint64 seconds, double fraction): the burst starts at that device time |
+| `tx_eob` | ends the burst at that sample (`END_BURST` / `end_of_burst`) |
+| none | samples stream continuously, untimed |
+
+A read is split into chunks at `tx_sob` and `tx_time` and after `tx_eob`.
+The writer writes each chunk to the device, its flags on the right
+samples, until it is all taken. A late chunk (reported at write time) is
+dropped. Stopping or deleting a stream drops what it has queued and ends a
+burst it left open. A separate thread reads the device's transmit reports
+(`readStreamStatus` / `recv_async_msg`) and publishes them for the stream
+that last wrote: a `BurstAck` notice for an acknowledged end of burst, and
+a `BurstError` (`UNDERFLOW`, `LATE`, `SEQUENCE`, `OTHER`) for errors.
+`StreamStats` counts `items` written, `underflows`, `late` bursts, `bursts`
+acknowledged and `dropped_messages` (chunks dropped, malformed messages).
+After repeated hard write errors the radio is taken as lost, as for
+receive. Retuning on a `tx_freq` tag is not supported: tune with `Tune` at a
+device time instead.
 
 ### rtl_tcp
 
@@ -414,6 +472,43 @@ SigMF output gets a `reconnect` annotation, its comment the error, and a
 new capture segment where samples resume; raw output simply continues. The
 progress line counts reconnects and shows `waiting` until samples flow.
 
+`tx` flags: `-i BASE|FILE|-` (a SigMF recording; `--raw` for a raw file,
+`-` for raw samples on stdin), `--format cf32|cs16|cs8|cu8` (raw input,
+default cf32), `--channels`, `--repeat N|forever` (default 1),
+`--start-at +SECONDS|EPOCH`, `--burst`, `--gap SECONDS` (between bursts,
+default 0), `--retune-captures`, `--data ENDPOINT` (as for `rx`),
+`--timeout SECONDS` (default 10), `--strict`, `-q`, and the radio overrides
+(`--backend`, `--freq`, `--rate`, `--gain`, ...). The input's datatype is the
+stream's wire format; the SigMF sample rate and first capture's
+`core:frequency` configure the TX channels unless overridden, and the
+recording's `core:num_channels` must match the channels (raw input takes
+their count). `tx` opens the radio (`SESSION`), creates a tagged `PULL`
+stream (`INTERLEAVED` for more than one channel) and sends with
+`StreamWriter`:
+
+- untimed, the input streams continuously, `tx_sob` on its first sample and
+  `tx_eob` on the last sample of the last repetition;
+- `--start-at` times the first sample: on the device clock where the radio
+  has timed streams (`+S` from the device time read after setup, `EPOCH`
+  converted with the host-device offset), else by waiting on the host and
+  sending untimed;
+- `--burst` sends each repetition as its own burst, repetition `k` timed at
+  start + `k` (length / rate + gap), the start 0.5 s ahead if not given;
+- `--retune-captures` issues a device-timed `Tune` of the TX channels for
+  each capture segment with `core:frequency`, at the time of its first
+  sample in each repetition, before sending that segment's samples; it needs
+  timed streams and a file.
+
+Stdin is read as it arrives, one sample held back until more come or the
+input ends, so the last sample carries `tx_eob`; stdin cannot repeat. A
+progress line on stderr shows samples, rate, underflows, late bursts and
+the repetition. After the last sample, `tx` waits for the device to
+acknowledge every burst (or report it late), for at most the samples' time
+plus `--timeout`. Ctrl-C stops at once: the stream is deleted with its
+session, ending the burst, and `tx` exits 0. It exits 1 on a failure, and
+with `--strict` also if the device reported an underflow, a late burst or
+another transmit error.
+
 The server takes a radio as lost after repeated hard read errors (the
 device unplugged or powered off): it sends `RadioLost`, deletes the radio's
 streams and closes it, so clients see the failure at once rather than a
@@ -505,13 +600,20 @@ annotations for any overflow or dropped samples.
 ### Transmitting from SigMF
 
 ```bash
-sdrstreamctl tx -s radio-host:50051 -c b210.yaml -i capture --repeat 3 --start-at +1
+sdrstreamctl tx -s radio-host:50051 -c b210.yaml -i capture --gain 0 \
+    --repeat 3 --burst --gap 0.5 --start-at +1 --retune-captures --strict
 ```
 
-`tx` reads the datatype, rate and frequency from `capture.sigmf-meta` (the
-config overrides them), opens the radio's TX channel, creates a ZeroMQ PULL
-stream, and sends the samples with `tx_time` on the first and `tx_eob` on
-the last of each repetition.
+`tx` reads the datatype, rate and frequency from `capture.sigmf-meta`
+(flags and the config override them), opens the radio's TX channel for the
+command's lifetime, creates a tagged ZeroMQ PULL stream and sends three
+bursts: the first one second ahead on the device clock, each with `tx_sob`
+and `tx_time` on its first sample and `tx_eob` on its last, 0.5 s apart.
+Each capture segment's `core:frequency` becomes a device-timed `Tune` at
+that segment's first sample. It waits for the radio to acknowledge the
+bursts and exits 1 if any underflowed or was late. Without `--burst` the
+repetitions stream back to back as one burst; `-i - --format cs16` reads
+raw samples from stdin.
 
 ### A synchronized two-channel start with a self-test skew check
 
@@ -576,20 +678,33 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 - End to end against `soapy_sim`: sessions over TCP and the Unix socket,
   `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
   barriers, driver access and restore, session cleanup, the synchronized
-  two-channel start.
+  two-channel start. Transmit streams: the sim's capture holds exactly the
+  samples sent, timed bursts start at their device time, late bursts and
+  underflows are reported, one and two channels, wire format conversion,
+  SUB and connect, stop and delete. `tx`: SigMF of every datatype, repeats,
+  bursts, timed and late starts, retuning per capture, raw files and stdin,
+  two channels, Ctrl-C and errors.
 - `soapy_sim` device args: `serial`, `rx_channels`, `tx_channels`,
   `signal=adsb`, and `presence=PATH`: the device exists only while `PATH`
   does; while it is missing, enumeration and opening fail and reads fail
   (`vanish=error`, the default) or time out (`vanish=timeout`). The `rx`
   retry tests use it for a radio that disappears and returns, and restart
-  the server under a running `rx`.
+  the server under a running `rx`. Transmit settings: `tx_capture_path`
+  (samples written, per channel), `tx_buffer` (samples a write may run
+  ahead of the device time), and read-only `tx_bursts` and `tx_freq_log`
+  (each burst's start and length; where the transmitted frequency
+  changed), also written to `tx_capture_path.log` when the stream closes.
 - The UHD backend against a fake `UsrpOps`: a two-channel radio with a
   device clock, command time, timed and chained stream commands, packet
   metadata and errors, and a property tree, including the synchronized
-  two-channel start through a property.
+  two-channel start through a property; its transmit streamer paces sends,
+  starts bursts at their time, reports late bursts, underflows and burst
+  acknowledgements.
 - Compatibility: GNU Radio's ZeroMQ source decoding sdrstream streams with
-  tags, sdrstream decoding a GNU Radio ZeroMQ sink, gr-osmosdr's rtl_tcp
-  source, dump1090 reading from `sdrstreamctl rx`.
+  tags, sdrstream decoding a GNU Radio ZeroMQ sink, a GNU Radio flowgraph's
+  tagged bursts (`tx_sob`, `tx_time`, `tx_eob`) through a `push_sink` to a
+  transmit stream, gr-osmosdr's rtl_tcp source, dump1090 reading from
+  `sdrstreamctl rx`.
 - Coverage above 85% (gcovr); clang-format LLVM.
 - Hardware: `tools/hw-check.sh` runs `tests/hardware` against an attached
   radio, per backend: enumeration, SigMF capture with no errors or drops
@@ -598,7 +713,10 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   contiguous burst at the requested time followed by a queued untimed
   burst, a device barrier returning before a timed start, UHD property
   access, rtl_tcp header, rate and retune, and `rx | dump1090` without
-  drops. Not run in CI. The tests take `SDRSTREAM_HW_ARGS` (device args;
+  drops. Transmit, at 433.92 MHz and 0 dB gain in bursts of 40 ms: a
+  device-timed burst acknowledged without underflow, a burst timed at the
+  stream's start reported late, and a stream starved between two pieces
+  reporting an underflow. Not run in CI. The tests take `SDRSTREAM_HW_ARGS` (device args;
   unset skips them), `SDRSTREAM_HW_BACKENDS` (default `uhd,soapy`),
   `SDRSTREAM_HW_SOAPY_ARGS` (default `driver=uhd,` and the device args),
   `SDRSTREAM_HW_FREQ`, `SDRSTREAM_HW_GAIN`, `SDRSTREAM_HW_RATE`,

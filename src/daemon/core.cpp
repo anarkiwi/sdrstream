@@ -5,6 +5,8 @@
 #include "sdrstreamd/rtltcp_stream.hpp"
 #include "sdrstreamd/rx_path.hpp"
 #include "sdrstreamd/rx_stream.hpp"
+#include "sdrstreamd/tx_path.hpp"
+#include "sdrstreamd/tx_stream.hpp"
 
 #include <spdlog/fmt/ranges.h>
 #include <spdlog/spdlog.h>
@@ -461,6 +463,24 @@ void Core::dispatch_open(const Ctx &ctx, const v1::Request &req, Done done) {
         }
         radio->set_channels(v1::RX, sc);
       }
+      if (auto *tx = radio->device->tx_path()) {
+        tx->set_notice([this, id = radio->id](v1::Notice n) {
+          n.set_radio_id(id);
+          bus_.publish(std::move(n));
+        });
+        tx->set_lost([this, weak = std::weak_ptr<Radio>(radio)](
+                         const std::string &reason) {
+          auto lost = weak.lock();
+          if (!lost) {
+            return;
+          }
+          lost->exec.post([this, weak, reason] {
+            if (auto r = weak.lock()) {
+              radio_lost(r, reason);
+            }
+          });
+        });
+      }
       if (req.tags_size() > 0) {
         radio->device->emit_tags({req.tags().begin(), req.tags().end()},
                                  std::nullopt);
@@ -863,7 +883,19 @@ bool Core::run_on(const std::shared_ptr<Radio> &radio,
 
 v1::SetChannelsReply Core::reopen(const std::shared_ptr<Radio> &radio,
                                   const v1::SetChannels &cmd) {
-  if (cmd.direction() != v1::TX) {
+  if (cmd.direction() == v1::TX) {
+    const std::vector<uint32_t> want(cmd.channels().begin(),
+                                     cmd.channels().end());
+    std::lock_guard lock(m_);
+    for (const auto &[id, e] : streams_) {
+      if (e.radio_id == radio->id && e.direction == v1::TX &&
+          e.state == v1::StreamStateChange::STARTED &&
+          e.stream->channels() != want) {
+        throw CommandError(v1::Error::FAILED_PRECONDITION,
+                           "transmit stream '" + id + "' is started");
+      }
+    }
+  } else {
     std::set<uint32_t> keep(cmd.channels().begin(), cmd.channels().end());
     std::lock_guard lock(m_);
     for (const auto &[id, e] : streams_) {
@@ -918,8 +950,7 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     }
   }
   if (cmd.direction() == v1::TX) {
-    throw CommandError(v1::Error::UNSUPPORTED,
-                       "TX data streams are not implemented yet");
+    return stream_create_tx(ctx, radio, cmd);
   }
   const bool rtl = cmd.transport_case() == v1::StreamCreate::kRtltcp;
   if (rtl) {
@@ -971,11 +1002,16 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     streamer = rx->streamer();
   }
   std::shared_ptr<DataStream> stream;
+  std::shared_ptr<RxSink> sink;
   if (rtl) {
-    stream = make_rtltcp(radio, cmd, chans.front());
+    auto s = make_rtltcp(radio, cmd, chans.front());
+    stream = s;
+    sink = s;
   } else {
-    stream = std::make_shared<RxStream>(cmd, chans, streamer.format,
+    auto s = std::make_shared<RxStream>(cmd, chans, streamer.format,
                                         rx->offset(), options_.ipc_access);
+    stream = s;
+    sink = s;
   }
   {
     std::lock_guard lock(m_);
@@ -993,7 +1029,7 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
     e.rtltcp = rtl;
     streams_[id] = std::move(e);
   }
-  rx->attach(stream);
+  rx->attach(sink);
   stream_notice(radio->id, id, v1::StreamStateChange::CREATED);
   spdlog::info("radio {}: stream {} created: {}", radio->id, id,
                fmt::join(stream->endpoints(), " "));
@@ -1006,7 +1042,104 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   return reply;
 }
 
-std::shared_ptr<DataStream>
+std::vector<uint32_t> Core::tx_channels_for(const std::shared_ptr<Radio> &radio,
+                                            const v1::StreamCreate &cmd) {
+  std::vector<uint32_t> chans(cmd.channels().begin(), cmd.channels().end());
+  if (chans.empty()) {
+    if (auto *tx = radio->device->tx_path(); tx && tx->is_open()) {
+      chans = tx->streamer().channels;
+    }
+  }
+  if (chans.empty()) {
+    for (const auto &c : radio->config.channels()) {
+      if (c.direction() == v1::TX &&
+          std::find(chans.begin(), chans.end(), c.channel()) == chans.end()) {
+        chans.push_back(c.channel());
+      }
+    }
+  }
+  if (chans.empty()) {
+    chans.push_back(0);
+  }
+  if (std::set<uint32_t>(chans.begin(), chans.end()).size() != chans.size()) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT, "stream channels repeat");
+  }
+  return chans;
+}
+
+void Core::ensure_tx_streamer(const std::shared_ptr<Radio> &radio,
+                              const std::vector<uint32_t> &chans) {
+  auto *tx = radio->device->tx_path();
+  if (tx->is_open() && tx->streamer().channels == chans) {
+    return;
+  }
+  v1::SetChannels sc;
+  sc.set_radio_id(radio->id);
+  sc.set_direction(v1::TX);
+  for (const auto ch : chans) {
+    sc.add_channels(ch);
+  }
+  reopen(radio, sc);
+}
+
+v1::StreamCreateReply
+Core::stream_create_tx(const Ctx &ctx, const std::shared_ptr<Radio> &radio,
+                       const v1::StreamCreate &cmd) {
+  const auto &id = cmd.stream_id();
+  if (cmd.transport_case() == v1::StreamCreate::kRtltcp) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT,
+                       "transmit streams take samples over ZeroMQ");
+  }
+  auto *tx = radio->device->tx_path();
+  if (!tx) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "radio '" + radio->id + "' has no transmit data path");
+  }
+  const auto chans = tx_channels_for(radio, cmd);
+  {
+    std::lock_guard lock(m_);
+    for (const auto &[other, e] : streams_) {
+      if (e.radio_id == radio->id && e.direction == v1::TX &&
+          e.state == v1::StreamStateChange::STARTED &&
+          e.stream->channels() != chans) {
+        throw CommandError(v1::Error::FAILED_PRECONDITION,
+                           "transmit stream '" + other +
+                               "' is started on other channels");
+      }
+    }
+  }
+  ensure_tx_streamer(radio, chans);
+  const auto streamer = tx->streamer();
+  auto stream = std::make_shared<TxStream>(cmd, chans, streamer.format, tx,
+                                           options_.ipc_access);
+  {
+    std::lock_guard lock(m_);
+    if (streams_.count(id)) {
+      throw CommandError(v1::Error::ALREADY_EXISTS,
+                         "stream '" + id + "' already exists");
+    }
+    StreamEntry e;
+    e.stream = stream;
+    e.radio_id = radio->id;
+    e.session = ctx.session->id;
+    e.lifetime =
+        cmd.lifetime() == v1::PERSISTENT ? v1::PERSISTENT : v1::SESSION;
+    e.direction = v1::TX;
+    streams_[id] = std::move(e);
+  }
+  stream_notice(radio->id, id, v1::StreamStateChange::CREATED);
+  spdlog::info("radio {}: transmit stream {} created: {}", radio->id, id,
+               fmt::join(stream->endpoints(), " "));
+  v1::StreamCreateReply reply;
+  for (const auto &ep : stream->endpoints()) {
+    reply.add_endpoints(ep);
+  }
+  reply.set_max_packet_samples(static_cast<uint32_t>(streamer.mtu));
+  reply.set_item_size(stream->item_size());
+  return reply;
+}
+
+std::shared_ptr<RtlTcpStream>
 Core::make_rtltcp(const std::shared_ptr<Radio> &radio,
                   const v1::StreamCreate &cmd, uint32_t channel) {
   const auto &t = cmd.rtltcp();
@@ -1116,6 +1249,7 @@ std::size_t Core::started_streams(const std::string &radio_id) const {
 void Core::stream_start(const std::shared_ptr<Radio> &radio,
                         const std::string &id) {
   std::shared_ptr<DataStream> stream;
+  v1::Direction direction = v1::RX;
   {
     std::lock_guard lock(m_);
     const auto it = streams_.find(id);
@@ -1126,6 +1260,27 @@ void Core::stream_start(const std::shared_ptr<Radio> &radio,
       return;
     }
     stream = it->second.stream;
+    direction = it->second.direction;
+    if (direction == v1::TX) {
+      for (const auto &[other, e] : streams_) {
+        if (e.radio_id == radio->id && e.direction == v1::TX &&
+            e.state == v1::StreamStateChange::STARTED) {
+          throw CommandError(v1::Error::FAILED_PRECONDITION,
+                             "transmit stream '" + other +
+                                 "' is started; one transmits at a time");
+        }
+      }
+    }
+  }
+  if (direction == v1::TX) {
+    ensure_tx_streamer(radio, stream->channels());
+    stream->start();
+    {
+      std::lock_guard lock(m_);
+      streams_[id].state = v1::StreamStateChange::STARTED;
+    }
+    stream_notice(radio->id, id, v1::StreamStateChange::STARTED);
+    return;
   }
   const bool first = started_streams(radio->id) == 0;
   stream->start();
@@ -1150,6 +1305,7 @@ void Core::stream_start(const std::shared_ptr<Radio> &radio,
 void Core::stream_stop(const std::shared_ptr<Radio> &radio,
                        const std::string &id) {
   std::shared_ptr<DataStream> stream;
+  v1::Direction direction = v1::RX;
   {
     std::lock_guard lock(m_);
     const auto it = streams_.find(id);
@@ -1161,9 +1317,10 @@ void Core::stream_stop(const std::shared_ptr<Radio> &radio,
     }
     it->second.state = v1::StreamStateChange::STOPPED;
     stream = it->second.stream;
+    direction = it->second.direction;
   }
   stream->stop();
-  if (started_streams(radio->id) == 0 &&
+  if (direction == v1::RX && started_streams(radio->id) == 0 &&
       radio->config.rx_mode() != v1::RadioOpen::MANUAL && radio->device) {
     v1::StreamCommand sc;
     sc.set_radio_id(radio->id);
@@ -1632,9 +1789,17 @@ void Core::status_loop() {
     std::string streams;
     for (const auto &ss : st.streams()) {
       const auto &x = ss.stats();
-      streams += fmt::format(" {}={:.3g}/s items={} drops={} overflows={}",
-                             ss.stream_id(), x.items_per_second(), x.items(),
-                             x.dropped_messages(), x.overflows());
+      if (ss.direction() == v1::TX) {
+        streams += fmt::format(
+            " {}=tx {:.3g}/s items={} drops={} underflows={} late={} "
+            "bursts={}",
+            ss.stream_id(), x.items_per_second(), x.items(),
+            x.dropped_messages(), x.underflows(), x.late(), x.bursts());
+      } else {
+        streams += fmt::format(" {}={:.3g}/s items={} drops={} overflows={}",
+                               ss.stream_id(), x.items_per_second(), x.items(),
+                               x.dropped_messages(), x.overflows());
+      }
       if (const auto it = rtl_commands.find(ss.stream_id());
           it != rtl_commands.end()) {
         streams +=

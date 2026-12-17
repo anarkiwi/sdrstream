@@ -7,6 +7,7 @@ add_library(
   cmd_radio.cpp
   cmd_rx.cpp
   cmd_stream.cpp
+  cmd_tx.cpp
   options.cpp
   rx_support.cpp)
 target_include_directories(sdrstreamctl_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

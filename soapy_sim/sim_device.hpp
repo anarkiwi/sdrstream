@@ -24,6 +24,8 @@ namespace sdrstream::sim {
 inline constexpr const char *kDriverKey = "sdrstream_sim";
 inline constexpr std::size_t kMtu = 2040;
 inline constexpr std::size_t kTxBufferSamples = 8 * kMtu;
+// Entries kept in the tx_bursts and tx_freq_log settings.
+inline constexpr std::size_t kTxLogEntries = 256;
 
 // False if args name a presence file that does not exist.
 bool simPresent(const SoapySDR::Kwargs &args);
@@ -247,6 +249,13 @@ private:
             const std::string &what);
   bool startNextRx(Stream &s, Clock::time_point now);
   bool checkUnderflow(Stream &s);
+  static double freqAt(const Channel &c, long long devNs);
+  // Record where the first channel's frequency changes within k samples
+  // written from device sample n0.
+  void logTxFrequency(const Stream &s, std::int64_t n0, size_t k);
+  // The tx_bursts and tx_freq_log settings; under mu_.
+  std::string txBurstsText() const;
+  std::string txFreqLogText() const;
 
   mutable std::mutex mu_;
   mutable std::condition_variable cv_;
@@ -277,6 +286,14 @@ private:
   std::uint64_t setupCount_ = 0;
   long long commandDelayUs_ = 0;
   std::string txCapturePath_;
+  long long txBuffer_ = static_cast<long long>(kTxBufferSamples);
+  // (device time of the first sample, samples) of recent transmit bursts.
+  std::deque<std::pair<long long, std::uint64_t>> txBursts_;
+  // (samples transmitted before it, frequency) where the transmitted
+  // frequency changed, counting from the device's open.
+  std::deque<std::pair<std::uint64_t, double>> txFreqLog_;
+  std::uint64_t txWritten_ = 0;
+  std::optional<double> txLastFreq_;
   double toneOffset_ = 100e3;
   double toneFreq_ = 0.0;
   std::string signal_ = "tone";

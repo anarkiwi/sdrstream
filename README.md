@@ -82,6 +82,13 @@ sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 \
 sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cs16 \
     --duration 10 --start-at +2 -o capture
 
+# transmit capture.sigmf-* three times, as bursts 0.5 s apart from 1 s ahead
+sdrstreamctl -s radio-host:50051 tx -c b210.yaml -i capture --gain 0 \
+    --repeat 3 --burst --gap 0.5 --start-at +1
+
+# raw cs16 samples from stdin
+cat iq.cs16 | sdrstreamctl -s radio-host:50051 tx -c b210.yaml -i - --format cs16
+
 # radios and streams that outlive the command
 sdrstreamctl -s radio-host:50051 radio open -c adsb.yaml
 sdrstreamctl -s radio-host:50051 radio configure -r adsb --gain 40

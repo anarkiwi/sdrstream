@@ -34,6 +34,7 @@ struct CoreOptions {
 };
 
 class DataStream;
+class RtlTcpStream;
 struct SessionState;
 struct SeqFrame;
 struct Restore;
@@ -111,9 +112,19 @@ private:
   void stream_stop(const std::shared_ptr<Radio> &radio, const std::string &id);
   void stream_delete(const std::shared_ptr<Radio> &radio,
                      const std::string &id);
-  std::shared_ptr<DataStream> make_rtltcp(const std::shared_ptr<Radio> &radio,
-                                          const v1::StreamCreate &cmd,
-                                          uint32_t channel);
+  std::shared_ptr<RtlTcpStream> make_rtltcp(const std::shared_ptr<Radio> &radio,
+                                            const v1::StreamCreate &cmd,
+                                            uint32_t channel);
+  v1::StreamCreateReply stream_create_tx(const Ctx &ctx,
+                                         const std::shared_ptr<Radio> &radio,
+                                         const v1::StreamCreate &cmd);
+  // A transmit stream's channels: as asked, else the open transmit
+  // streamer's, else the configured TX channels, else channel 0.
+  std::vector<uint32_t> tx_channels_for(const std::shared_ptr<Radio> &radio,
+                                        const v1::StreamCreate &cmd);
+  // Reopen the radio's transmit streamer on chans unless it is already.
+  void ensure_tx_streamer(const std::shared_ptr<Radio> &radio,
+                          const std::vector<uint32_t> &chans);
   // Apply (or ignore) an rtl_tcp client's command on the radio's executor.
   void rtltcp_command(const std::weak_ptr<Radio> &radio,
                       const std::string &stream_id, uint32_t channel,

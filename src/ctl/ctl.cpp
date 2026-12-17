@@ -105,6 +105,7 @@ int run(int argc, const char *const *argv, std::ostream &out,
   add_pending(app, ctx);
   add_driver_access(app, ctx);
   add_rx(app, ctx);
+  add_tx(app, ctx);
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {

@@ -589,6 +589,13 @@ SoapySDR::Stream *SimDevice::setupStream(const int direction,
 
 void SimDevice::closeStream(SoapySDR::Stream *handle) {
   std::lock_guard lock(mu_);
+  const auto it = streams_.find(handle);
+  if (it != streams_.end() && it->second->direction == SOAPY_SDR_TX &&
+      !it->second->capture.empty()) {
+    std::ofstream(txCapturePath_ + ".log", std::ios::trunc)
+        << "tx_bursts=" << txBurstsText() << "\n"
+        << "tx_freq_log=" << txFreqLogText() << "\n";
+  }
   streams_.erase(handle);
   cv_.notify_all();
 }
@@ -809,6 +816,38 @@ bool SimDevice::checkUnderflow(Stream &s) {
   return true;
 }
 
+double SimDevice::freqAt(const Channel &c, long long devNs) {
+  const auto &tl = c.freqTimeline;
+  auto it = std::upper_bound(
+      tl.begin(), tl.end(), devNs,
+      [](long long t, const auto &entry) { return t < entry.first; });
+  return it == tl.begin() ? tl.front().second : (it - 1)->second;
+}
+
+void SimDevice::logTxFrequency(const Stream &s, std::int64_t n0, size_t k) {
+  if (k == 0) {
+    return;
+  }
+  const auto &c = tx_[s.channels[0]];
+  const auto note = [&](std::uint64_t at, double freq) {
+    if (txLastFreq_ != freq) {
+      txFreqLog_.emplace_back(at, freq);
+      if (txFreqLog_.size() > kTxLogEntries) {
+        txFreqLog_.pop_front();
+      }
+      txLastFreq_ = freq;
+    }
+  };
+  note(txWritten_, freqAt(c, sampleTime(n0, s.rate)));
+  const auto last = n0 + static_cast<std::int64_t>(k) - 1;
+  for (const auto &[t, freq] : c.freqTimeline) {
+    const auto n = sampleIndexAt(t, s.rate);
+    if (n > n0 && n <= last) {
+      note(txWritten_ + static_cast<std::uint64_t>(n - n0), freq);
+    }
+  }
+}
+
 int SimDevice::writeStream(SoapySDR::Stream *handle, const void *const *buffs,
                            const size_t numElems, int &flags,
                            const long long timeNs, const long timeoutUs) {
@@ -817,6 +856,13 @@ int SimDevice::writeStream(SoapySDR::Stream *handle, const void *const *buffs,
   auto &s = stream(handle);
   if (s.direction != SOAPY_SDR_TX) {
     return SOAPY_SDR_NOT_SUPPORTED;
+  }
+  if (absent()) {
+    if (!vanish_timeout_) {
+      return SOAPY_SDR_CORRUPTION;
+    }
+    cv_.wait_until(lock, deadline);
+    return SOAPY_SDR_TIMEOUT;
   }
   const size_t k = std::min(numElems, kMtu);
   const bool endBurst = (flags & SOAPY_SDR_END_BURST) != 0 && k == numElems;
@@ -838,10 +884,13 @@ int SimDevice::writeStream(SoapySDR::Stream *handle, const void *const *buffs,
       s.txN = sampleIndexAt(now + kTxStartLeadNs, s.rate);
     }
     s.inBurst = true;
+    txBursts_.emplace_back(sampleTime(s.txN, s.rate), 0);
+    if (txBursts_.size() > kTxLogEntries) {
+      txBursts_.pop_front();
+    }
   }
   while (true) {
-    const std::int64_t last = s.txN + static_cast<std::int64_t>(k) -
-                              static_cast<std::int64_t>(kTxBufferSamples);
+    const std::int64_t last = s.txN + static_cast<std::int64_t>(k) - txBuffer_;
     if (devNow() >= sampleTime(last, s.rate)) {
       break;
     }
@@ -856,10 +905,14 @@ int SimDevice::writeStream(SoapySDR::Stream *handle, const void *const *buffs,
         static_cast<std::streamsize>(k * formatBytes(s.format)));
     s.capture[p]->flush();
   }
+  logTxFrequency(s, s.txN, k);
+  txWritten_ += k;
+  txBursts_.back().second += k;
   s.txN += static_cast<std::int64_t>(k);
   if (endBurst) {
     s.inBurst = false;
-    s.events.push_back({0, SOAPY_SDR_END_BURST, sampleTime(s.txN, s.rate)});
+    s.events.push_back({0, SOAPY_SDR_END_BURST | SOAPY_SDR_HAS_TIME,
+                        sampleTime(s.txN, s.rate)});
     cv_.notify_all();
   }
   return static_cast<int>(k);
@@ -984,7 +1037,18 @@ SoapySDR::ArgInfoList SimDevice::getSettingInfo() const {
       argInfo("command_delay_us", "0", T::INT,
               "control path latency of stream commands"),
       argInfo("tx_capture_path", "", T::STRING,
-              "append transmitted samples to this file"),
+              "append transmitted samples to this file (and .1, .2 for "
+              "further channels); closing a transmit stream writes "
+              "tx_bursts and tx_freq_log to this path plus .log"),
+      argInfo("tx_buffer", std::to_string(kTxBufferSamples), T::INT,
+              "samples a transmit write may run ahead of the device time"),
+      argInfo("tx_bursts", "", T::STRING,
+              "read only: recent transmit bursts as start_ns:samples;... "
+              "(write empty to clear)"),
+      argInfo("tx_freq_log", "", T::STRING,
+              "read only: sample:frequency;... where the transmitted "
+              "frequency changed, samples counted from the open (write "
+              "empty to clear)"),
       argInfo("tone_offset", "100000", T::FLOAT,
               "baseband tone frequency when tone_freq is 0"),
       argInfo("tone_freq", "0", T::FLOAT,
@@ -1022,6 +1086,23 @@ void SimDevice::writeSetting(const std::string &key, const std::string &value) {
     commandDelayUs_ = std::stoll(value);
   } else if (key == "tx_capture_path") {
     txCapturePath_ = value;
+  } else if (key == "tx_buffer") {
+    const auto n = std::stoll(value);
+    if (n < static_cast<long long>(kMtu)) {
+      throw std::invalid_argument("sdrstream_sim: tx_buffer is at least " +
+                                  std::to_string(kMtu));
+    }
+    txBuffer_ = n;
+  } else if (key == "tx_bursts" || key == "tx_freq_log") {
+    if (!value.empty()) {
+      throw std::invalid_argument("sdrstream_sim: " + key +
+                                  " is read only; write empty to clear");
+    }
+    if (key == "tx_bursts") {
+      txBursts_.clear();
+    } else {
+      txFreqLog_.clear();
+    }
   } else if (key == "tone_offset") {
     toneOffset_ = std::stod(value);
   } else if (key == "tone_freq") {
@@ -1056,6 +1137,25 @@ void SimDevice::writeSetting(const std::string &key, const std::string &value) {
   }
 }
 
+std::string SimDevice::txBurstsText() const {
+  std::string out;
+  for (const auto &[t, n] : txBursts_) {
+    out +=
+        (out.empty() ? "" : ";") + std::to_string(t) + ":" + std::to_string(n);
+  }
+  return out;
+}
+
+std::string SimDevice::txFreqLogText() const {
+  std::string out;
+  char buf[64];
+  for (const auto &[n, f] : txFreqLog_) {
+    std::snprintf(buf, sizeof(buf), "%.17g", f);
+    out += (out.empty() ? "" : ";") + std::to_string(n) + ":" + buf;
+  }
+  return out;
+}
+
 std::string SimDevice::readSetting(const std::string &key) const {
   std::lock_guard lock(mu_);
   if (key == "overflow_every") {
@@ -1078,6 +1178,15 @@ std::string SimDevice::readSetting(const std::string &key) const {
   }
   if (key == "tx_capture_path") {
     return txCapturePath_;
+  }
+  if (key == "tx_buffer") {
+    return std::to_string(txBuffer_);
+  }
+  if (key == "tx_bursts") {
+    return txBurstsText();
+  }
+  if (key == "tx_freq_log") {
+    return txFreqLogText();
   }
   if (key == "tone_offset") {
     return std::to_string(toneOffset_);

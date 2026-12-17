@@ -169,6 +169,7 @@ SoapyDevice::~SoapyDevice() {
 
 void SoapyDevice::close() {
   rx_.stop();
+  tx_.stop();
   if (!dev_) {
     return;
   }
@@ -177,10 +178,7 @@ void SoapyDevice::close() {
     dev_->closeStream(rx_stream_);
     rx_stream_ = nullptr;
   }
-  if (tx_stream_) {
-    dev_->closeStream(tx_stream_);
-    tx_stream_ = nullptr;
-  }
+  close_tx();
   SoapySDR::Device::unmake(dev_);
   dev_ = nullptr;
 }
@@ -382,6 +380,9 @@ v1::ConfigureReply SoapyDevice::configure(const v1::RadioConfigure &cfg,
   if (reformat) {
     format_ = cfg.format();
   }
+  if (reformat && tx_stream_) {
+    open_tx(tx_channels_);
+  }
   if (dev_->getNumChannels(SOAPY_SDR_RX) > 0 && (!rx_stream_ || reformat)) {
     const bool had = rx_stream_ != nullptr;
     open_rx(had ? rx_channels_ : default_rx_channels());
@@ -531,6 +532,38 @@ SoapyDevice::open_rx(const std::vector<uint32_t> &channels) {
   return side;
 }
 
+void SoapyDevice::close_tx() {
+  if (tx_stream_) {
+    dev_->deactivateStream(tx_stream_);
+    dev_->closeStream(tx_stream_);
+    tx_stream_ = nullptr;
+  }
+}
+
+std::vector<std::string>
+SoapyDevice::open_tx(const std::vector<uint32_t> &channels) {
+  for (const auto ch : channels) {
+    check_channel(SOAPY_SDR_TX, ch);
+  }
+  std::vector<std::string> side;
+  tx_.pause();
+  if (tx_stream_) {
+    close_tx();
+    side.push_back("tx_streamer_closed");
+  }
+  const std::vector<size_t> chans(channels.begin(), channels.end());
+  tx_stream_ = dev_->setupStream(SOAPY_SDR_TX, soapy_format(format_), chans);
+  tx_channels_ = channels;
+  tx_mtu_ = dev_->getStreamMTU(tx_stream_);
+  check_soapy(dev_->activateStream(tx_stream_), "activateStream");
+  TxStreamer st;
+  st.channels = channels;
+  st.format = format_;
+  st.mtu = tx_mtu_;
+  tx_.open(this, std::move(st));
+  return side;
+}
+
 v1::SetChannelsReply SoapyDevice::set_channels(const v1::SetChannels &cmd) {
   if (cmd.channels().empty()) {
     throw CommandError(v1::Error::INVALID_ARGUMENT, "no channels");
@@ -539,19 +572,10 @@ v1::SetChannelsReply SoapyDevice::set_channels(const v1::SetChannels &cmd) {
                                     cmd.channels().end());
   v1::SetChannelsReply reply;
   if (cmd.direction() == v1::TX) {
-    for (const auto ch : chans) {
-      check_channel(SOAPY_SDR_TX, ch);
+    for (auto &s : open_tx(chans)) {
+      reply.add_side_effects(std::move(s));
     }
-    if (tx_stream_) {
-      dev_->closeStream(tx_stream_);
-      tx_stream_ = nullptr;
-      reply.add_side_effects("tx_streamer_closed");
-    }
-    const std::vector<size_t> sz(chans.begin(), chans.end());
-    tx_stream_ = dev_->setupStream(SOAPY_SDR_TX, soapy_format(format_), sz);
-    tx_channels_ = chans;
-    reply.set_max_packet_samples(
-        static_cast<uint32_t>(dev_->getStreamMTU(tx_stream_)));
+    reply.set_max_packet_samples(static_cast<uint32_t>(tx_mtu_));
   } else {
     for (auto &s : open_rx(chans)) {
       reply.add_side_effects(std::move(s));
@@ -775,6 +799,74 @@ RxRead SoapyDevice::read(void *const *buffs, size_t max, int64_t timeout_us) {
     r.message = SoapySDR::errToStr(ret);
   }
   return r;
+}
+
+TxWrite SoapyDevice::write(const void *const *buffs, size_t n,
+                           const TxMeta &meta, int64_t timeout_us) {
+  int flags = meta.eob ? SOAPY_SDR_END_BURST : 0;
+  long long t = 0;
+  if (meta.time_ns) {
+    flags |= SOAPY_SDR_HAS_TIME;
+    t = *meta.time_ns;
+  }
+  const int ret = dev_->writeStream(tx_stream_, buffs, n, flags, t,
+                                    static_cast<long>(timeout_us));
+  TxWrite w;
+  if (ret >= 0) {
+    w.n = static_cast<size_t>(ret);
+    return w;
+  }
+  switch (ret) {
+  case SOAPY_SDR_TIMEOUT:
+    w.error = TxWrite::Error::TIMEOUT;
+    break;
+  case SOAPY_SDR_TIME_ERROR:
+    w.error = TxWrite::Error::LATE;
+    break;
+  case SOAPY_SDR_UNDERFLOW:
+    w.error = TxWrite::Error::UNDERFLOW;
+    break;
+  default:
+    w.error = TxWrite::Error::OTHER;
+    w.message = SoapySDR::errToStr(ret);
+  }
+  return w;
+}
+
+TxStatus SoapyDevice::status(int64_t timeout_us) {
+  size_t mask = 0;
+  int flags = 0;
+  long long t = 0;
+  const int ret = dev_->readStreamStatus(tx_stream_, mask, flags, t,
+                                         static_cast<long>(timeout_us));
+  TxStatus s;
+  s.has_time = (flags & SOAPY_SDR_HAS_TIME) != 0;
+  s.time_ns = t;
+  switch (ret) {
+  case 0:
+    s.kind = (flags & SOAPY_SDR_END_BURST) != 0 ? TxStatus::Kind::ACK
+                                                : TxStatus::Kind::NONE;
+    break;
+  case SOAPY_SDR_TIMEOUT:
+    s.kind = TxStatus::Kind::NONE;
+    break;
+  case SOAPY_SDR_NOT_SUPPORTED:
+    s.kind = TxStatus::Kind::UNSUPPORTED;
+    break;
+  case SOAPY_SDR_UNDERFLOW:
+    s.kind = TxStatus::Kind::UNDERFLOW;
+    break;
+  case SOAPY_SDR_TIME_ERROR:
+    s.kind = TxStatus::Kind::LATE;
+    break;
+  case SOAPY_SDR_CORRUPTION:
+    s.kind = TxStatus::Kind::SEQUENCE;
+    break;
+  default:
+    s.kind = TxStatus::Kind::OTHER;
+    s.message = SoapySDR::errToStr(ret);
+  }
+  return s;
 }
 
 std::unique_ptr<Device> open_soapy(const v1::RadioOpen &open) {

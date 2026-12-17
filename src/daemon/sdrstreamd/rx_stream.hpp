@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sdrstreamd/data_stream.hpp"
+#include "sdrstreamd/rx_path.hpp"
 #include "sdrstreamd/socket_access.hpp"
 
 #include <atomic>
@@ -32,7 +33,7 @@ namespace sdrstreamd {
 // idle or the stream stops, since GNU Radio drops tags outside a message's
 // items. Message offsets count items of the radio
 // since the stream was created, so they skip where items were not sent.
-class RxStream : public DataStream {
+class RxStream : public DataStream, public RxSink {
 public:
   static constexpr size_t kQueueDepth = 64;
 

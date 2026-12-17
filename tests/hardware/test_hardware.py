@@ -136,12 +136,18 @@ def last_line(err):
     return err.replace("\x1b[K", "").replace("\r", "\n").strip().splitlines()[-1]
 
 
-def progress_counts(err):
-    """errors and dropped from sdrstreamctl rx's last progress line."""
+def progress_fields(err):
+    """The "name value" fields of sdrstreamctl's last progress line."""
     fields = {}
     for part in last_line(err).split("[", 1)[1].rstrip("]").split(","):
         key, _, value = part.strip().partition(" ")
         fields[key] = value
+    return fields
+
+
+def progress_counts(err):
+    """errors and dropped from sdrstreamctl rx's last progress line."""
+    fields = progress_fields(err)
     return int(fields["errors"]), float(fields["dropped"])
 
 
@@ -504,3 +510,114 @@ def test_dump1090_pipe(backend):
     log(f"{backend}: {last_line(err)}")
     assert progress_counts(err) == (0, 0), err
     assert "100%" in err
+
+
+# Transmit checks keep to 0 dB of gain at 433.92 MHz and bursts of 50 ms or
+# less.
+TX_FREQ = "433.92M"
+TX_RATE = 1e6
+TX_SAMPLES = 40000
+
+
+def tx_cmd(backend, *args):
+    """sdrstreamctl tx on the backend's radio."""
+    return [
+        SDRSTREAMCTL,
+        "-s",
+        SERVER,
+        "tx",
+        "--backend",
+        backend,
+        "--driver-args",
+        driver_args(backend),
+        "--freq",
+        TX_FREQ,
+        "--rate",
+        str(TX_RATE),
+        "--gain",
+        "0",
+        *args,
+    ]
+
+
+def tone_cs16(n):
+    """n samples of a low level tone, cs16 bytes."""
+    k = np.arange(n)
+    iq = 0.1 * np.exp(2j * np.pi * 10e3 * k / TX_RATE)
+    out = np.empty(2 * n, dtype=np.int16)
+    out[0::2] = np.round(iq.real * 32767)
+    out[1::2] = np.round(iq.imag * 32767)
+    return out.tobytes()
+
+
+def tx_counts(err):
+    """underflows and late from sdrstreamctl tx's last progress line."""
+    fields = progress_fields(err)
+    return int(fields["underflows"]), int(fields["late"])
+
+
+def run_tx_burst(backend, tmp_path, *args):
+    """Transmit one TX_SAMPLES burst from a raw file."""
+    path = tmp_path / "burst.cs16"
+    path.write_bytes(tone_cs16(TX_SAMPLES))
+    proc = subprocess.run(
+        tx_cmd(backend, "-i", str(path), "--raw", "--format", "cs16", "--burst")
+        + list(args),
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    log(f"{backend}: {last_line(proc.stderr)}")
+    return proc
+
+
+def test_tx_timed_burst(backend, tmp_path):
+    """A device-timed 40 ms burst is acknowledged with no underflow."""
+    proc = run_tx_burst(backend, tmp_path, "--start-at", "+0.5", "--strict")
+    assert proc.returncode == 0, proc.stderr
+    assert "acknowledged before the timeout" not in proc.stderr, proc.stderr
+    assert tx_counts(proc.stderr) == (0, 0), proc.stderr
+
+
+def test_tx_late_burst(backend, tmp_path):
+    """A burst timed at the moment the stream started is reported late
+    (once per late packet on some radios), and not acknowledged."""
+    proc = run_tx_burst(backend, tmp_path, "--start-at", "+0")
+    assert proc.returncode == 0, proc.stderr
+    assert tx_counts(proc.stderr)[1] >= 1, proc.stderr
+
+
+def tx_streaming():
+    """Whether the server has a started transmit stream."""
+    status = yaml.safe_load(ctl("status").stdout) or {}
+    return any(
+        s.get("direction") == "TX" and s.get("state") == "STARTED"
+        for s in status.get("streams", [])
+    )
+
+
+def test_tx_underflow(backend):
+    """A continuous stream starved between two 10 ms pieces underflows."""
+    piece = tone_cs16(10000)
+    # pylint: disable-next=consider-using-with
+    tx = subprocess.Popen(
+        tx_cmd(backend, "-i", "-", "--format", "cs16"),
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=False,
+    )
+    # Once its stream has started, so the pause falls within the stream.
+    deadline = time.monotonic() + TIMEOUT
+    while not tx_streaming() and time.monotonic() < deadline:
+        assert tx.poll() is None, tx.stderr.read().decode()
+        time.sleep(0.1)
+    tx.stdin.write(piece)
+    tx.stdin.flush()
+    time.sleep(0.5)
+    tx.stdin.write(piece)
+    tx.stdin.close()
+    err = tx.stderr.read().decode()
+    assert tx.wait(timeout=TIMEOUT) == 0, err
+    log(f"{backend}: {last_line(err)}")
+    assert tx_counts(err)[0] >= 1, err

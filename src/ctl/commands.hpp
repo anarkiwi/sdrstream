@@ -51,6 +51,7 @@ void add_seq(CLI::App &app, Context &ctx);
 void add_pending(CLI::App &app, Context &ctx);
 void add_driver_access(CLI::App &app, Context &ctx);
 void add_rx(CLI::App &app, Context &ctx);
+void add_tx(CLI::App &app, Context &ctx);
 
 // A subcommand whose positional arguments are never taken for a parent's
 // subcommand names.

@@ -2,6 +2,7 @@
 
 #include "sdrstreamd/data_stream.hpp"
 #include "sdrstreamd/rtltcp.hpp"
+#include "sdrstreamd/rx_path.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -29,7 +30,7 @@ namespace sdrstreamd {
 //
 // The socket is bound on creation, so its port is known, and listens only
 // while the stream is started; stopping it disconnects every client.
-class RtlTcpStream : public DataStream {
+class RtlTcpStream : public DataStream, public RxSink {
 public:
   struct Hooks {
     // A client connected or disconnected.

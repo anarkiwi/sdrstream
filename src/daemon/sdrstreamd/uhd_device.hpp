@@ -2,6 +2,7 @@
 
 #include "sdrstreamd/device.hpp"
 #include "sdrstreamd/rx_path.hpp"
+#include "sdrstreamd/tx_path.hpp"
 #include "sdrstreamd/usrp_ops.hpp"
 
 #include <memory>
@@ -25,10 +26,13 @@ std::string uhd_device_args(const std::string &driver_args);
 // time kMultiChannelLeadNs ahead, and an untimed continuation of a chain at
 // the device time the chain's previous burst ends.
 //
+// Transmit likewise starts an untimed burst on more than one channel at the
+// device time kMultiChannelLeadNs ahead.
+//
 // FINISH is a STOP_CONTINUOUS, which a radio that chains stream commands
 // takes after the burst in progress; an RFNoC radio ends every burst at its
 // count and would cut it short on a stop, so there FINISH issues nothing.
-class UhdDevice : public Device, private RxSource {
+class UhdDevice : public Device, private RxSource, private TxTarget {
 public:
   static constexpr int64_t kMultiChannelLeadNs = 100000000;
   static constexpr const char *kWireFormat = "sc16";
@@ -51,12 +55,17 @@ public:
   void mark_streams(uint64_t marker_id) override;
   void emit_tags(const std::vector<v1::Tag> &tags, const At &at) override;
   RxPath *rx_path() override { return &rx_; }
+  TxPath *tx_path() override { return &tx_; }
   void close() override;
 
 private:
   class CommandTime;
 
   RxRead read(void *const *buffs, size_t max, int64_t timeout_us) override;
+  TxWrite write(const void *const *buffs, size_t n, const TxMeta &meta,
+                int64_t timeout_us) override;
+  TxStatus status(int64_t timeout_us) override;
+  std::vector<std::string> open_tx(const std::vector<uint32_t> &channels);
 
   UsrpOps &ops() const;
   uhd::time_spec_t device_time(const At &at);
@@ -84,8 +93,11 @@ private:
   std::optional<int64_t> chain_next_ns_;
   uhd::tx_streamer::sptr tx_stream_;
   std::vector<uint32_t> tx_channels_;
+  // Writer thread state: a burst is in progress on the device.
+  bool tx_in_burst_ = false;
   std::vector<bool> agc_;
   RxPath rx_;
+  TxPath tx_;
 };
 
 std::unique_ptr<Device> open_uhd(const v1::RadioOpen &open);

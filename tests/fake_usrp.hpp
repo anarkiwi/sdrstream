@@ -83,6 +83,13 @@ struct FakeUsrpState {
   std::set<std::string> opaque{kTimeNow};
   std::map<std::string, uint32_t> gpio{{"FP0/OUT", 0}, {"FP0/DDR", 0}};
   std::deque<uhd::rx_metadata_t::error_code_t> inject;
+  // Transmitted bytes by channel, (device time, samples) of each transmit
+  // burst, and how far ahead of the device time a send may run.
+  std::map<size_t, std::string> tx_data;
+  std::vector<std::pair<int64_t, uint64_t>> tx_bursts;
+  int64_t tx_buffer = 16000;
+  // Make send() throw, as a device gone away does.
+  bool tx_fail = false;
   int live_rx = 0;
   int live_tx = 0;
   bool reopen_violation = false;
@@ -346,11 +353,23 @@ private:
   std::optional<int64_t> error_time_;
 };
 
+// A transmit streamer: sends are paced to run at most tx_buffer samples
+// ahead of the device time, taking what fits as the device time passes, and
+// recorded per channel; a burst starts at its time spec (late ones are dropped
+// to their end of burst with a TIME_ERROR) or, untimed, kStartLeadNs ahead; an
+// end of burst is acknowledged, and a burst left without samples underflows.
+// Reports come from recv_async_msg.
 class FakeTxStreamer : public uhd::tx_streamer {
 public:
+  static constexpr int64_t kStartLeadNs = 10000000;
+
   FakeTxStreamer(std::shared_ptr<FakeUsrpState> st,
                  const uhd::stream_args_t &args)
-      : st_(std::move(st)), channels_(args.channels.size()) {
+      : st_(std::move(st)), format_(fake_format(args.cpu_format)) {
+    channels_.assign(args.channels.begin(), args.channels.end());
+    if (channels_.empty()) {
+      channels_.push_back(0);
+    }
     std::lock_guard lock(st_->m);
     ++st_->live_tx;
   }
@@ -358,22 +377,134 @@ public:
     std::lock_guard lock(st_->m);
     --st_->live_tx;
   }
-  size_t get_num_channels() const override { return channels_; }
+  size_t get_num_channels() const override { return channels_.size(); }
   size_t get_max_num_samps() const override { return st_->max_samps; }
-  size_t send(const buffs_type &, const size_t n, const uhd::tx_metadata_t &,
-              const double) override {
+
+  size_t send(const buffs_type &buffs, const size_t n,
+              const uhd::tx_metadata_t &md, const double timeout) override {
+    std::unique_lock lock(st_->m);
+    if (st_->tx_fail) {
+      throw uhd::io_error("fake: transmit failed");
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::microseconds(static_cast<int64_t>(
+                              std::llround(timeout * 1e6)));
+    check_underflow();
+    if (dropping_) {
+      dropping_ = !md.end_of_burst;
+      return n;
+    }
+    if (!in_burst_) {
+      rate_ = st_->tx[channels_[0]].rate;
+      const int64_t now = st_->device_now();
+      if (md.has_time_spec) {
+        const int64_t t = fake_ns(md.time_spec);
+        if (t < now) {
+          report(uhd::async_metadata_t::EVENT_CODE_TIME_ERROR, t);
+          dropping_ = !md.end_of_burst;
+          return n;
+        }
+        n_ = sdrstream::sim::sampleIndexAt(t, rate_);
+      } else {
+        n_ = sdrstream::sim::sampleIndexAt(now + kStartLeadNs, rate_);
+      }
+      in_burst_ = true;
+      st_->tx_bursts.emplace_back(sdrstream::sim::sampleTime(n_, rate_), 0);
+    }
+    const auto size = sdrstream::sim::formatBytes(format_);
+    size_t sent = 0;
+    while (sent < n) {
+      const int64_t dev = st_->device_now();
+      const int64_t ahead = n_ - sdrstream::sim::sampleIndexAt(dev, rate_);
+      const int64_t room = st_->tx_buffer - ahead;
+      if (room <= 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          return sent;
+        }
+        st_->cv.wait_until(
+            lock,
+            std::min(deadline, now + std::chrono::nanoseconds(
+                                         sdrstream::sim::sampleTime(
+                                             n_ - st_->tx_buffer + 1, rate_) -
+                                         dev)));
+        continue;
+      }
+      const size_t k = std::min(n - sent, static_cast<size_t>(room));
+      for (size_t p = 0; p < channels_.size(); ++p) {
+        st_->tx_data[channels_[p]].append(
+            static_cast<const char *>(buffs[p]) + sent * size, k * size);
+      }
+      n_ += static_cast<int64_t>(k);
+      st_->tx_bursts.back().second += k;
+      sent += k;
+    }
+    if (md.end_of_burst) {
+      in_burst_ = false;
+      report(uhd::async_metadata_t::EVENT_CODE_BURST_ACK,
+             sdrstream::sim::sampleTime(n_, rate_));
+    }
     return n;
   }
-  bool recv_async_msg(uhd::async_metadata_t &, double) override {
-    return false;
+
+  bool recv_async_msg(uhd::async_metadata_t &md, double timeout) override {
+    std::unique_lock lock(st_->m);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::microseconds(static_cast<int64_t>(
+                              std::llround(timeout * 1e6)));
+    for (;;) {
+      check_underflow();
+      if (!async_.empty()) {
+        md = async_.front();
+        async_.pop_front();
+        return true;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return false;
+      }
+      auto until = deadline;
+      if (in_burst_) {
+        const int64_t left =
+            sdrstream::sim::sampleTime(n_, rate_) - st_->device_now() + 1000;
+        until = std::min(
+            until, now + std::chrono::nanoseconds(std::max<int64_t>(left, 0)));
+      }
+      st_->cv.wait_until(lock, until);
+    }
   }
   void post_output_action(const std::shared_ptr<uhd::rfnoc::action_info> &,
                           const size_t) override {}
   uhd::device_addr_t get_stream_info(const size_t) const override { return {}; }
 
 private:
+  // Under m.
+  void report(uhd::async_metadata_t::event_code_t code, int64_t t) {
+    uhd::async_metadata_t md;
+    md.channel = 0;
+    md.has_time_spec = true;
+    md.time_spec = fake_spec(t);
+    md.event_code = code;
+    async_.push_back(md);
+    st_->cv.notify_all();
+  }
+  void check_underflow() {
+    if (in_burst_ &&
+        st_->device_now() > sdrstream::sim::sampleTime(n_, rate_)) {
+      in_burst_ = false;
+      report(uhd::async_metadata_t::EVENT_CODE_UNDERFLOW,
+             sdrstream::sim::sampleTime(n_, rate_));
+    }
+  }
+
   std::shared_ptr<FakeUsrpState> st_;
-  size_t channels_;
+  sdrstream::sim::Format format_;
+  std::vector<size_t> channels_;
+  bool in_burst_ = false;
+  bool dropping_ = false;
+  int64_t n_ = 0;
+  double rate_ = 1e6;
+  std::deque<uhd::async_metadata_t> async_;
 };
 
 class FakeUsrp : public UsrpOps {
