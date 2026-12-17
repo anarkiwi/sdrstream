@@ -6,6 +6,8 @@ add_executable(
   rx_path_test.cpp
   rx_test.cpp
   soapy_device_test.cpp
+  tx_path_test.cpp
+  tx_test.cpp
   uhd_device_test.cpp
   vendor_log_test.cpp
   yaml_proto_test.cpp)
@@ -46,4 +48,5 @@ if(SDRSTREAM_COVERAGE)
 endif()
 add_subdirectory(wire)
 target_sources(sdrstream_tests PRIVATE rtltcp_protocol_test.cpp rtltcp_test.cpp)
-target_sources(sdrstream_tests PRIVATE ctl_commands_test.cpp ctl_options_test.cpp ctl_sigmf_test.cpp)
+target_sources(sdrstream_tests PRIVATE ctl_commands_test.cpp ctl_options_test.cpp ctl_sigmf_test.cpp
+                                      ctl_tx_test.cpp)

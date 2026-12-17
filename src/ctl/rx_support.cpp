@@ -56,7 +56,8 @@ std::string server_socket_dir(const std::string &server) {
 }
 
 std::string bind_endpoint(const std::string &data, const std::string &server,
-                          const std::string &unique) {
+                          const std::string &unique,
+                          const std::string &prefix) {
   if (!data.empty()) {
     if (starts_with(data, "tcp://")) {
       return "tcp://*:" + tcp_parts(data).second;
@@ -65,7 +66,7 @@ std::string bind_endpoint(const std::string &data, const std::string &server,
   }
   const auto dir = server_socket_dir(server);
   if (!dir.empty()) {
-    return "ipc://" + dir + "/rx-" + unique + ".ipc";
+    return "ipc://" + dir + "/" + prefix + "-" + unique + ".ipc";
   }
   return "tcp://*:0";
 }
@@ -140,9 +141,15 @@ std::optional<double> RetryPolicy::next(double streamed) {
 
 Progress::Progress(std::ostream &err, bool enabled,
                    std::optional<uint64_t> total,
-                   std::chrono::milliseconds interval)
+                   std::chrono::milliseconds interval, std::string label)
     : err_(err), enabled_(enabled), total_(total), interval_(interval),
-      start_(std::chrono::steady_clock::now()), last_(start_) {}
+      start_(std::chrono::steady_clock::now()), last_(start_),
+      label_(std::move(label)) {}
+
+std::string Progress::error_fields(uint64_t errors, uint64_t dropped) {
+  return "errors " + std::to_string(errors) + ", dropped " +
+         si(static_cast<double>(dropped));
+}
 
 double Progress::rate(uint64_t since_first, double streaming) {
   constexpr double kMinSeconds = 0.25;
@@ -153,9 +160,15 @@ double Progress::rate(uint64_t since_first, double streaming) {
 std::string Progress::line(uint64_t samples, uint64_t errors, uint64_t dropped,
                            double elapsed,
                            std::optional<double> rate_now) const {
+  return line(samples, error_fields(errors, dropped), elapsed, rate_now);
+}
+
+std::string Progress::line(uint64_t samples, const std::string &fields,
+                           double elapsed,
+                           std::optional<double> rate_now) const {
   const double rate = rate_now.value_or(0);
   std::string tail = clock_text(elapsed);
-  std::string head = "rx: ";
+  std::string head = label_ + ": ";
   if (total_ && *total_ > 0) {
     const double frac = std::min(1.0, static_cast<double>(samples) /
                                           static_cast<double>(*total_));
@@ -175,21 +188,19 @@ std::string Progress::line(uint64_t samples, uint64_t errors, uint64_t dropped,
     head += si(static_cast<double>(samples)) + " samples";
   }
   const auto speed = rate_now ? si(rate) + " samples/s" : "waiting";
-  return head + " [" + tail + ", " + speed + ", errors " +
-         std::to_string(errors) + ", dropped " +
-         si(static_cast<double>(dropped)) +
+  return head + " [" + tail + ", " + speed + ", " + fields +
          (reconnects_ > 0 ? ", reconnects " + std::to_string(reconnects_)
                           : "") +
          "]";
 }
 
-void Progress::draw(uint64_t samples, uint64_t errors, uint64_t dropped) {
+void Progress::draw(uint64_t samples, const std::string &fields) {
   const auto now = std::chrono::steady_clock::now();
   const auto secs = [&](auto from) {
     return std::chrono::duration<double>(now - from).count();
   };
   err_ << (drawn_ ? "\r" : "")
-       << line(samples, errors, dropped, secs(start_),
+       << line(samples, fields, secs(start_),
                first_ ? std::optional<double>(
                             rate(samples - first_samples_, secs(*first_)))
                       : std::nullopt)
@@ -197,6 +208,10 @@ void Progress::draw(uint64_t samples, uint64_t errors, uint64_t dropped) {
 }
 
 void Progress::update(uint64_t samples, uint64_t errors, uint64_t dropped) {
+  update(samples, error_fields(errors, dropped));
+}
+
+void Progress::update(uint64_t samples, const std::string &fields) {
   const auto now = std::chrono::steady_clock::now();
   if (!first_ && samples > first_samples_) {
     first_ = now;
@@ -206,7 +221,7 @@ void Progress::update(uint64_t samples, uint64_t errors, uint64_t dropped) {
     return;
   }
   last_ = now;
-  draw(samples, errors, dropped);
+  draw(samples, fields);
   err_ << std::flush;
   drawn_ = true;
 }
@@ -223,10 +238,14 @@ void Progress::reconnecting(uint64_t samples) {
 }
 
 void Progress::finish(uint64_t samples, uint64_t errors, uint64_t dropped) {
+  finish(samples, error_fields(errors, dropped));
+}
+
+void Progress::finish(uint64_t samples, const std::string &fields) {
   if (!enabled_) {
     return;
   }
-  draw(samples, errors, dropped);
+  draw(samples, fields);
   err_ << "\n" << std::flush;
 }
 

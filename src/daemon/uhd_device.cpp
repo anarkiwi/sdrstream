@@ -294,6 +294,7 @@ UsrpOps &UhdDevice::ops() const {
 
 void UhdDevice::close() {
   rx_.stop();
+  tx_.stop();
   if (!ops_) {
     return;
   }
@@ -543,6 +544,9 @@ v1::ConfigureReply UhdDevice::configure(const v1::RadioConfigure &cfg,
   if (reformat) {
     format_ = cfg.format();
   }
+  if (reformat && tx_stream_) {
+    open_tx(tx_channels_);
+  }
   if (!agc_.empty() && (!rx_stream_ || reformat)) {
     const bool had = rx_stream_ != nullptr;
     open_rx(had ? rx_channels_ : default_rx_channels());
@@ -724,6 +728,32 @@ UhdDevice::open_rx(const std::vector<uint32_t> &channels) {
   return side;
 }
 
+std::vector<std::string>
+UhdDevice::open_tx(const std::vector<uint32_t> &channels) {
+  for (const auto ch : channels) {
+    check_channel(Dir::TX, ch);
+  }
+  std::vector<std::string> side;
+  tx_.pause();
+  if (tx_stream_) {
+    tx_stream_.reset();
+    side.push_back("tx_streamer_closed");
+  }
+  uhd::stream_args_t args(uhd_format(format_), kWireFormat);
+  args.channels.assign(channels.begin(), channels.end());
+  tx_stream_ = ops().get_tx_stream(args);
+  tx_channels_ = channels;
+  tx_in_burst_ = false;
+  TxStreamer st;
+  st.channels = channels;
+  st.format = format_;
+  st.mtu = tx_stream_->get_max_num_samps();
+  spdlog::info("uhd: {} TX streamer on {} channel(s), {} samples a packet",
+               mboard_, channels.size(), st.mtu);
+  tx_.open(this, std::move(st));
+  return side;
+}
+
 v1::SetChannelsReply UhdDevice::set_channels(const v1::SetChannels &cmd) {
   if (cmd.channels().empty()) {
     throw CommandError(v1::Error::INVALID_ARGUMENT, "no channels");
@@ -732,17 +762,9 @@ v1::SetChannelsReply UhdDevice::set_channels(const v1::SetChannels &cmd) {
                                     cmd.channels().end());
   v1::SetChannelsReply reply;
   if (cmd.direction() == v1::TX) {
-    for (const auto ch : chans) {
-      check_channel(Dir::TX, ch);
+    for (auto &s : open_tx(chans)) {
+      reply.add_side_effects(std::move(s));
     }
-    if (tx_stream_) {
-      tx_stream_.reset();
-      reply.add_side_effects("tx_streamer_closed");
-    }
-    uhd::stream_args_t args(uhd_format(format_), kWireFormat);
-    args.channels.assign(chans.begin(), chans.end());
-    tx_stream_ = ops().get_tx_stream(args);
-    tx_channels_ = chans;
     reply.set_max_packet_samples(
         static_cast<uint32_t>(tx_stream_->get_max_num_samps()));
   } else {
@@ -971,6 +993,63 @@ RxRead UhdDevice::read(void *const *buffs, size_t max, int64_t timeout_us) {
     r.message = md.strerror();
   }
   return r;
+}
+
+TxWrite UhdDevice::write(const void *const *buffs, size_t n, const TxMeta &meta,
+                         int64_t timeout_us) {
+  uhd::tx_metadata_t md;
+  md.start_of_burst = meta.sob;
+  md.end_of_burst = meta.eob;
+  if (meta.time_ns) {
+    md.has_time_spec = true;
+    md.time_spec = from_ns(*meta.time_ns);
+  } else if (!tx_in_burst_ && tx_channels_.size() > 1 && n > 0) {
+    md.has_time_spec = true;
+    md.time_spec = ops().get_time_now() + from_ns(kMultiChannelLeadNs);
+  }
+  const uhd::tx_streamer::buffs_type b(buffs, tx_channels_.size());
+  TxWrite w;
+  w.n = tx_stream_->send(b, n, md, static_cast<double>(timeout_us) / 1e6);
+  if (w.n > 0 || (n == 0 && meta.eob)) {
+    tx_in_burst_ = !(meta.eob && w.n == n);
+  }
+  if (w.n < n) {
+    w.error = TxWrite::Error::TIMEOUT;
+  }
+  return w;
+}
+
+TxStatus UhdDevice::status(int64_t timeout_us) {
+  uhd::async_metadata_t md;
+  TxStatus s;
+  if (!tx_stream_->recv_async_msg(md, static_cast<double>(timeout_us) / 1e6)) {
+    return s;
+  }
+  s.has_time = md.has_time_spec;
+  s.time_ns = to_ns(md.time_spec);
+  switch (md.event_code) {
+  case uhd::async_metadata_t::EVENT_CODE_BURST_ACK:
+    s.kind = TxStatus::Kind::ACK;
+    break;
+  case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW:
+  case uhd::async_metadata_t::EVENT_CODE_UNDERFLOW_IN_PACKET:
+    s.kind = TxStatus::Kind::UNDERFLOW;
+    break;
+  case uhd::async_metadata_t::EVENT_CODE_TIME_ERROR:
+    s.kind = TxStatus::Kind::LATE;
+    break;
+  case uhd::async_metadata_t::EVENT_CODE_SEQ_ERROR:
+  case uhd::async_metadata_t::EVENT_CODE_SEQ_ERROR_IN_BURST:
+    s.kind = TxStatus::Kind::SEQUENCE;
+    break;
+  case uhd::async_metadata_t::EVENT_CODE_USER_PAYLOAD:
+    s.kind = TxStatus::Kind::NONE;
+    break;
+  default:
+    s.kind = TxStatus::Kind::OTHER;
+    s.message = "async event " + std::to_string(md.event_code);
+  }
+  return s;
 }
 
 std::unique_ptr<Device> open_uhd(const v1::RadioOpen &open) {

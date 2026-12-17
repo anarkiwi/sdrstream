@@ -15,6 +15,8 @@ add_library(
   server.cpp
   socket_access.cpp
   soapy_device.cpp
+  tx_path.cpp
+  tx_stream.cpp
   uhd_device.cpp
   usrp_ops_uhd.cpp
   vendor.cpp)
@@ -23,6 +25,7 @@ target_compile_definitions(sdrstreamd_core
                            PRIVATE SDRSTREAM_VERSION="${PROJECT_VERSION}")
 target_link_libraries(
   sdrstreamd_core
+  PRIVATE sdrstream_streams
   PUBLIC sdrstream_common sdrstream_proto sdrstream_wire gRPC::grpc++ SoapySDR
          UHD::uhd PkgConfig::ZMQ spdlog::spdlog Threads::Threads)
 target_include_directories(sdrstreamd_core PRIVATE ${CPPZMQ_INCLUDE_DIR})

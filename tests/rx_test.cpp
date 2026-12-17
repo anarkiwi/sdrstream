@@ -503,8 +503,6 @@ TEST_F(RxTest, StreamErrorsAndStreamerChanges) {
             v1::Error::ALREADY_EXISTS);
   EXPECT_EQ(error("stream_create: {stream_id: '', radio_id: r}"),
             v1::Error::INVALID_ARGUMENT);
-  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX}"),
-            v1::Error::UNSUPPORTED);
   EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, channels: [0, "
                   "0]}"),
             v1::Error::INVALID_ARGUMENT);

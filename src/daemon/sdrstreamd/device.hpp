@@ -13,6 +13,7 @@
 namespace sdrstreamd {
 
 class RxPath;
+class TxPath;
 
 namespace v1 = sdrstream::v1;
 
@@ -69,6 +70,11 @@ public:
   // reads the streamer concurrently with control calls; set_channels and
   // close pause it first.
   virtual RxPath *rx_path() { return nullptr; }
+  // The transmit data path, where the backend has one. SetChannels for TX
+  // opens the transmit streamer and points the path at it; its threads
+  // write and read status concurrently with control calls, and
+  // set_channels and close pause it first.
+  virtual TxPath *tx_path() { return nullptr; }
   virtual void close() = 0;
 };
 

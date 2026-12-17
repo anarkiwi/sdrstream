@@ -119,6 +119,9 @@ TEST_F(CoreTest, RadioLifecycle) {
   r = call(s, c,
            "id: 13\nset_channels: {radio_id: a, direction: TX, channels: [0]}");
   EXPECT_EQ(core_->status().radios(0).tx_channels_size(), 1);
+  r = call(s, c,
+           "id: 16\nstream_create: {stream_id: t, radio_id: a, direction: TX}");
+  EXPECT_EQ(r.error().code(), v1::Error::UNSUPPORTED);
 
   EXPECT_TRUE(call(s, c, "id: 14\nradio_close: {radio_id: a}").has_ok());
   EXPECT_TRUE(fake_->called("a close"));

@@ -27,9 +27,11 @@ std::string server_socket_dir(const std::string &server);
 
 // The data endpoint for the server to bind: data if given (a tcp:// host is
 // replaced by *, since the server binds every interface), else an ipc://
-// path beside the server's Unix socket, else tcp://*:0.
+// path beside the server's Unix socket named PREFIX-UNIQUE.ipc, else
+// tcp://*:0.
 std::string bind_endpoint(const std::string &data, const std::string &server,
-                          const std::string &unique);
+                          const std::string &unique,
+                          const std::string &prefix = "rx");
 
 // The endpoint to connect to the server's bound endpoint: ipc:// as bound;
 // tcp:// on the host of data if it names one, else the server's host.
@@ -66,14 +68,19 @@ private:
 };
 
 // A tqdm-style progress line on err, redrawn in place at most every
-// interval and once at the end.
+// interval and once at the end: "LABEL: samples [time, rate, FIELDS]".
 class Progress {
 public:
   Progress(std::ostream &err, bool enabled, std::optional<uint64_t> total,
-           std::chrono::milliseconds interval = std::chrono::milliseconds(500));
+           std::chrono::milliseconds interval = std::chrono::milliseconds(500),
+           std::string label = "rx");
   void set_total(std::optional<uint64_t> total) { total_ = total; }
+  // With the fields "errors N, dropped N".
   void update(uint64_t samples, uint64_t errors, uint64_t dropped);
   void finish(uint64_t samples, uint64_t errors, uint64_t dropped);
+  void update(uint64_t samples, const std::string &fields);
+  void finish(uint64_t samples, const std::string &fields);
+  static std::string error_fields(uint64_t errors, uint64_t dropped);
   // A line of its own on err, whether or not the progress line is shown.
   void log(const std::string &line);
   // The stream was lost with samples written so far: count a reconnect and
@@ -83,6 +90,8 @@ public:
   // while waiting for the first sample.
   std::string line(uint64_t samples, uint64_t errors, uint64_t dropped,
                    double elapsed, std::optional<double> rate) const;
+  std::string line(uint64_t samples, const std::string &fields, double elapsed,
+                   std::optional<double> rate) const;
   // The rate from the samples received after the first read and the
   // seconds since it; 0 until a quarter second has passed.
   static double rate(uint64_t since_first, double streaming);
@@ -98,7 +107,8 @@ private:
   uint64_t first_samples_ = 0;
   uint64_t reconnects_ = 0;
   bool drawn_ = false;
-  void draw(uint64_t samples, uint64_t errors, uint64_t dropped);
+  std::string label_;
+  void draw(uint64_t samples, const std::string &fields);
 };
 
 struct RecorderOptions {

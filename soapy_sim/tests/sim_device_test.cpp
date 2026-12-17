@@ -611,6 +611,7 @@ protected:
     SimDeviceTest::TearDown();
     std::filesystem::remove(path);
     std::filesystem::remove(path.string() + ".1");
+    std::filesystem::remove(path.string() + ".log");
   }
 
   static std::vector<std::int16_t> ramp(size_t n, int base) {
@@ -659,7 +660,7 @@ TEST_F(SimTxTest, BurstIsCapturedAndAcknowledged) {
   int flags = 0;
   long long t = 0;
   EXPECT_EQ(status(s, flags, t, 500000), 0);
-  EXPECT_EQ(flags, SOAPY_SDR_END_BURST);
+  EXPECT_EQ(flags, SOAPY_SDR_END_BURST | SOAPY_SDR_HAS_TIME);
   EXPECT_EQ(status(s, flags, t, 20000), SOAPY_SDR_TIMEOUT);
   EXPECT_EQ(captured(path.string()), data);
   dev->deactivateStream(s);
@@ -714,6 +715,54 @@ TEST_F(SimTxTest, WriterIsPacedByBuffer) {
             SOAPY_SDR_TIMEOUT);
 }
 
+TEST_F(SimTxTest, BurstAndFrequencyLogs) {
+  dev->setFrequency(SOAPY_SDR_TX, 0, 915e6);
+  auto *s = tx();
+  const auto data = ramp(1000, 0);
+  const void *buf = data.data();
+  const long long at = now() + 50 * kMs;
+  // A retune at the 300th sample of the burst.
+  const long long retune = sampleTime(sampleIndexAt(at, kRate) + 300, kRate);
+  dev->setHardwareTime(retune, "CMD");
+  dev->setFrequency(SOAPY_SDR_TX, 0, 916e6);
+  dev->setHardwareTime(0, "CMD");
+  int flags = SOAPY_SDR_HAS_TIME | SOAPY_SDR_END_BURST;
+  EXPECT_EQ(dev->writeStream(s, &buf, 1000, flags, at, kTimeoutUs), 1000);
+  flags = SOAPY_SDR_END_BURST;
+  EXPECT_EQ(dev->writeStream(s, &buf, 500, flags, 0, kTimeoutUs), 500);
+  const auto bursts = dev->readSetting("tx_bursts");
+  const auto split = bursts.find(';');
+  ASSERT_NE(split, std::string::npos) << bursts;
+  EXPECT_EQ(bursts.substr(0, split),
+            std::to_string(sampleTime(sampleIndexAt(at, kRate), kRate)) +
+                ":1000");
+  EXPECT_EQ(bursts.substr(bursts.size() - 4), ":500") << bursts;
+  EXPECT_EQ(dev->readSetting("tx_freq_log"), "0:915000000;300:916000000");
+  const auto log = dev->readSetting("tx_bursts");
+  dev->closeStream(s);
+  std::ifstream in(path.string() + ".log");
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  EXPECT_EQ(text,
+            "tx_bursts=" + log + "\ntx_freq_log=0:915000000;300:916000000\n");
+  dev->writeSetting("tx_bursts", "");
+  dev->writeSetting("tx_freq_log", "");
+  EXPECT_EQ(dev->readSetting("tx_bursts"), "");
+  EXPECT_EQ(dev->readSetting("tx_freq_log"), "");
+}
+
+TEST_F(SimTxTest, LargerBufferRunsFurtherAhead) {
+  dev->writeSetting("tx_buffer", std::to_string(20 * kMtu));
+  auto *s = tx();
+  const auto data = ramp(kMtu, 0);
+  const void *buf = data.data();
+  // 10 MTUs ahead of the device time fit the buffer at once.
+  const long long at = now() + sampleTime(10 * kMtu, kRate);
+  int flags = SOAPY_SDR_HAS_TIME;
+  EXPECT_EQ(dev->writeStream(s, &buf, kMtu, flags, at, 1000),
+            static_cast<int>(kMtu));
+}
+
 TEST_F(SimTxTest, MultiChannelCapture) {
   auto *s = tx({0, 1});
   const auto a = ramp(100, 0);
@@ -761,7 +810,7 @@ TEST_F(SimDeviceTest, RegistersGpioAndSensors) {
 
 TEST_F(SimDeviceTest, SettingsRoundTrip) {
   const auto info = dev->getSettingInfo();
-  ASSERT_EQ(info.size(), 17U);
+  ASSERT_EQ(info.size(), 20U);
   for (const auto &arg : info) {
     EXPECT_EQ(dev->readSetting(arg.key).empty(), arg.value.empty()) << arg.key;
   }
@@ -771,7 +820,9 @@ TEST_F(SimDeviceTest, SettingsRoundTrip) {
       {"skew_seed", "9"},        {"command_delay_us", "5"},
       {"tx_capture_path", "/x"}, {"last_error", ""},
       {"biastee", "true"},       {"direct_samp", "2"},
-      {"offset_tune", "true"},   {"digital_agc", "true"}};
+      {"offset_tune", "true"},   {"digital_agc", "true"},
+      {"tx_buffer", "50000"},    {"tx_bursts", ""},
+      {"tx_freq_log", ""}};
   for (const auto &[k, v] : values) {
     dev->writeSetting(k, v);
     EXPECT_EQ(dev->readSetting(k), v) << k;
@@ -786,6 +837,8 @@ TEST_F(SimDeviceTest, SettingsRoundTrip) {
   EXPECT_EQ(std::stod(dev->readSetting("tone_freq")), 1e9);
   EXPECT_THROW(dev->writeSetting("self_test", "maybe"), std::invalid_argument);
   EXPECT_THROW(dev->writeSetting("direct_samp", "3"), std::invalid_argument);
+  EXPECT_THROW(dev->writeSetting("tx_buffer", "10"), std::invalid_argument);
+  EXPECT_THROW(dev->writeSetting("tx_bursts", "1:2"), std::invalid_argument);
   EXPECT_THROW(dev->writeSetting("nope", "1"), std::invalid_argument);
   EXPECT_THROW(dev->readSetting("nope"), std::invalid_argument);
 }
@@ -827,6 +880,16 @@ TEST(SimPresence, VanishesAndReturns) {
     std::ofstream(file) << "";
     EXPECT_GT(dev->readStream(s, buffs, kMtu, flags, t, kTimeoutUs), 0);
     dev->closeStream(s);
+    auto *tx = dev->setupStream(SOAPY_SDR_TX, SOAPY_SDR_CF32, {0});
+    const void *out[] = {buf.data()};
+    std::filesystem::remove(file);
+    flags = 0;
+    EXPECT_EQ(dev->writeStream(tx, out, 10, flags, 0, 1000),
+              std::string(mode) == "error" ? SOAPY_SDR_CORRUPTION
+                                           : SOAPY_SDR_TIMEOUT);
+    std::ofstream(file) << "";
+    EXPECT_EQ(dev->writeStream(tx, out, 10, flags, 0, kTimeoutUs), 10);
+    dev->closeStream(tx);
     SoapySDR::Device::unmake(dev);
   }
   std::filesystem::remove(file);
