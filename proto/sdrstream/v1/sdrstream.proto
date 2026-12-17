@@ -356,13 +356,22 @@ message Compression {
 
 // Closed samples are sent as the format's zero, every channel alike.
 message Squelch {
-  double threshold_db = 1;   // open when the filtered |x|^2 (full scale 1) >= this, dBFS
+  double threshold_db = 1;   // open when the filtered |x|^2 (full scale 1) >= this, dBFS (see reference)
   double alpha = 2;          // power IIR gain in (0, 1], as gr pwr_squelch_cc; 0: from tau
   double tau = 3;            // power IIR time constant, seconds; used when alpha is 0
   uint32 ramp = 4;           // raised-cosine edge, samples; 0 none
   double hold = 5;           // seconds kept open after power falls below threshold; 0 as gr
-  bool tags = 6;             // squelch_sob / squelch_eob tags, as gr
+  bool tags = 6;             // squelch_sob / squelch_eob tags, as gr unless extended (design.md)
   optional uint32 trigger_channel = 7; // a stream channel number; default the max power over them
+  enum Reference {
+    REFERENCE_UNSPECIFIED = 0; // ABSOLUTE
+    ABSOLUTE = 1;              // threshold_db is dBFS
+    NOISE_FLOOR = 2;           // threshold_db is dB above the estimated noise floor
+  }
+  Reference reference = 8;
+  double noise_window = 9;   // NOISE_FLOOR: seconds of history for the floor estimate; 0: 0.5
+  double pre = 10;           // seconds opened ahead of the item where it opens; needs ramp 0
+  double min_open = 11;      // seconds kept open at least, from the item where it opens
 }
 
 message RtlTcpTransport {
@@ -391,7 +400,7 @@ message StreamCreateReply {
   uint32 max_packet_samples = 2;
   uint32 item_size = 3; // bytes per item on the wire
   Compression compression = 4; // as applied, level resolved
-  Squelch squelch = 5;         // as applied, alpha resolved
+  Squelch squelch = 5;         // as applied: alpha, reference and noise_window resolved
 }
 
 message StreamStart { string stream_id = 1; }
@@ -592,6 +601,7 @@ message StreamStats {
   uint64 wire_bytes = 11; // RX ZeroMQ: bytes sent, after compression
   uint64 squelch_open_items = 12; // RX: items the squelch passed, ramps included
   uint64 squelch_opens = 13;      // RX: times the squelch opened
+  optional double squelch_noise_floor_db = 14; // RX NOISE_FLOOR: estimated floor, dBFS, once known
 }
 
 message Notice {

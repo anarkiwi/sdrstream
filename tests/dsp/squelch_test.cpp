@@ -533,5 +533,393 @@ TEST(Squelch, AlphaFromTau) {
                std::invalid_argument);
 }
 
+// Run an extended squelch over a buffer in analyse() calls of the given
+// sizes (cycled), gating whatever is ready after each in gate() calls of
+// at most gate_max items, then flush and gate the rest. Edges are absolute.
+std::vector<Edge> run_ahead(PowerSquelch &squelch, std::vector<cf> &data,
+                            const std::vector<size_t> &sizes,
+                            size_t gate_max = SIZE_MAX) {
+  std::vector<Edge> all;
+  size_t analysed = 0, gated = 0;
+  const auto drain = [&] {
+    while (squelch.ready() > 0) {
+      const size_t n = std::min(squelch.ready(), gate_max);
+      std::vector<void *> ptrs{data.data() + gated};
+      std::vector<Edge> edges;
+      squelch.gate(v1::CF32, ptrs, n, edges);
+      for (auto e : edges) {
+        EXPECT_LT(e.index, n);
+        e.index += gated;
+        all.push_back(e);
+      }
+      gated += n;
+    }
+  };
+  for (size_t call = 0; analysed < data.size(); ++call) {
+    const size_t n =
+        std::min(sizes[call % sizes.size()], data.size() - analysed);
+    std::vector<void *> ptrs{data.data() + analysed};
+    squelch.analyse(v1::CF32, ptrs, n, std::nullopt);
+    analysed += n;
+    EXPECT_LE(gated + squelch.ready(), analysed);
+    EXPECT_GE(gated + squelch.ready() + squelch.config().pre, analysed);
+    drain();
+  }
+  squelch.flush();
+  drain();
+  EXPECT_EQ(gated, data.size());
+  return all;
+}
+
+// Complex Gaussian noise of mean power 10^(db / 10).
+std::vector<cf> gaussian(size_t n, double db, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<float> d(
+      0.0f, static_cast<float>(std::sqrt(std::pow(10.0, db / 10) / 2)));
+  std::vector<cf> out(n);
+  for (auto &v : out) {
+    v = cf(d(rng), d(rng));
+  }
+  return out;
+}
+
+SquelchConfig noise_config(unsigned block = 64, unsigned blocks = 256) {
+  return {.threshold_db = 10.0,
+          .alpha = 1.0,
+          .reference = Reference::NOISE_FLOOR,
+          .noise_block = block,
+          .noise_blocks = blocks};
+}
+
+std::optional<double> floor_after(PowerSquelch &squelch, std::vector<cf> data) {
+  std::vector<Edge> edges;
+  std::vector<void *> ptrs{data.data()};
+  squelch.process(v1::CF32, ptrs, data.size(), std::nullopt, edges);
+  return squelch.noise_floor_db();
+}
+
+TEST(SquelchNoise, QuantileRatioMatchesTheGammaQuantile) {
+  std::mt19937 rng(11);
+  for (unsigned n : {4u, 16u, 120u, 1000u}) {
+    std::gamma_distribution<double> g(n, 1.0 / n);
+    std::vector<double> v(200000);
+    for (auto &x : v) {
+      x = g(rng);
+    }
+    const auto k = v.begin() + static_cast<long>(NOISE_QUANTILE * v.size());
+    std::nth_element(v.begin(), k, v.end());
+    EXPECT_NEAR(noise_quantile_ratio(n), *k, 0.01) << n;
+  }
+  EXPECT_NEAR(noise_quantile_ratio(1), -std::log(0.75), 0.01);
+  EXPECT_LT(noise_quantile_ratio(16), noise_quantile_ratio(120));
+  EXPECT_GT(noise_quantile_ratio(0), 0.0);
+}
+
+TEST(SquelchNoise, FloorConvergesToTheNoisePower) {
+  for (double db : {-60.0, -40.0, -20.0}) {
+    for (unsigned block : {16u, 120u}) {
+      SCOPED_TRACE(std::to_string(db) + " dB, block " + std::to_string(block));
+      PowerSquelch squelch(noise_config(block, 400));
+      EXPECT_FALSE(squelch.noise_floor_db());
+      const auto floor = floor_after(squelch, gaussian(block * 400 * 3, db, 5));
+      ASSERT_TRUE(floor);
+      EXPECT_NEAR(*floor, db, 0.3);
+    }
+  }
+}
+
+TEST(SquelchNoise, SparseBurstsDoNotRaiseTheFloor) {
+  constexpr unsigned block = 64, blocks = 500;
+  auto data = gaussian(block * blocks * 2, -50.0, 6);
+  // A strong burst in one block of every five.
+  for (size_t b = 0; b < data.size() / block; b += 5) {
+    for (size_t i = b * block; i < (b + 1) * block; ++i) {
+      data[i] += cf(0.7f, 0.0f);
+    }
+  }
+  PowerSquelch squelch(noise_config(block, blocks));
+  const auto floor = floor_after(squelch, data);
+  ASSERT_TRUE(floor);
+  EXPECT_NEAR(*floor, -50.0, 0.5);
+}
+
+TEST(SquelchNoise, FloorFollowsAStepWithinAWindow) {
+  constexpr unsigned block = 32, blocks = 256;
+  constexpr size_t window = size_t{block} * blocks;
+  for (const auto &[from, to] : {std::pair{-50.0, -30.0}, {-30.0, -50.0}}) {
+    SCOPED_TRACE(std::to_string(from) + " to " + std::to_string(to));
+    PowerSquelch squelch(noise_config(block, blocks));
+    ASSERT_TRUE(floor_after(squelch, gaussian(2 * window, from, 7)));
+    EXPECT_NEAR(*squelch.noise_floor_db(), from, 0.5);
+    const auto after = gaussian(2 * window, to, 8);
+    size_t followed = 0;
+    for (size_t at = 0; at < after.size() && !followed; at += block) {
+      floor_after(squelch, std::vector<cf>(
+                               after.begin() + static_cast<long>(at),
+                               after.begin() + static_cast<long>(at + block)));
+      if (std::abs(*squelch.noise_floor_db() - to) < 1.0) {
+        followed = at + block;
+      }
+    }
+    EXPECT_GT(followed, window / 8);
+    EXPECT_LE(followed, window);
+  }
+}
+
+TEST(SquelchNoise, WarmUpPassesEverything) {
+  constexpr unsigned block = 16, blocks = 8;
+  const auto in = gaussian(block * blocks + 50, -40.0, 9);
+  auto data = in;
+  PowerSquelch squelch(noise_config(block, blocks));
+  EXPECT_TRUE(squelch.warming_up());
+  EXPECT_TRUE(squelch.open());
+  const auto edges =
+      run_split(squelch, v1::CF32, std::vector<std::vector<cf> *>{&data},
+                data.size(), {5});
+  EXPECT_FALSE(squelch.warming_up());
+  ASSERT_TRUE(squelch.noise_floor_db());
+  // Open from the first item until the window is full, then closed on
+  // noise 10 dB below the threshold.
+  EXPECT_EQ(edges,
+            (std::vector<Edge>{{0, Edge::SOB}, {block * blocks, Edge::EOB}}));
+  for (size_t i = 0; i < data.size(); ++i) {
+    EXPECT_EQ(data[i], i < block * blocks ? in[i] : cf(0)) << i;
+  }
+  EXPECT_EQ(squelch.passed(), block * blocks);
+  EXPECT_EQ(squelch.opens(), 1u);
+  squelch.reset();
+  EXPECT_TRUE(squelch.warming_up());
+  EXPECT_FALSE(squelch.noise_floor_db());
+}
+
+TEST(SquelchNoise, SilenceStaysClosed) {
+  std::vector<cf> data(16 * 4 * 3, cf(0));
+  PowerSquelch squelch(noise_config(16, 4));
+  const auto floor = floor_after(squelch, data);
+  ASSERT_TRUE(floor);
+  EXPECT_LT(*floor, -150.0);
+  EXPECT_FALSE(squelch.open());
+}
+
+TEST(SquelchNoise, ThresholdIsAboveTheFloor) {
+  constexpr unsigned block = 32, blocks = 64;
+  auto data = gaussian(block * blocks * 2, -40.0, 10);
+  const size_t at = block * blocks + 500;
+  // 6 dB above the floor stays closed at a 10 dB threshold; 14 dB opens.
+  for (size_t i = at; i < at + 40; ++i) {
+    data[i] = cf(static_cast<float>(std::sqrt(std::pow(10.0, -3.4))), 0.0f);
+  }
+  for (size_t i = at + 300; i < at + 340; ++i) {
+    data[i] = cf(static_cast<float>(std::sqrt(std::pow(10.0, -2.6))), 0.0f);
+  }
+  SquelchConfig c = noise_config(block, blocks);
+  c.alpha = 0.5;
+  PowerSquelch squelch(c);
+  const auto edges =
+      run_split(squelch, v1::CF32, std::vector<std::vector<cf> *>{&data},
+                data.size(), {1000});
+  ASSERT_EQ(edges.size(), 4u);
+  EXPECT_EQ(edges[2], (Edge{at + 300, Edge::SOB}));
+  EXPECT_EQ(edges[3].kind, Edge::EOB);
+  EXPECT_GE(edges[3].index, at + 340);
+  EXPECT_LE(edges[3].index, at + 345);
+}
+
+TEST(SquelchNoise, NewWindowKeepsTheFloor) {
+  PowerSquelch squelch(noise_config(16, 32));
+  ASSERT_TRUE(floor_after(squelch, gaussian(16 * 32 * 2, -40.0, 12)));
+  const double before = *squelch.noise_floor_db();
+  squelch.set_noise_window(8, 128);
+  EXPECT_EQ(squelch.config().noise_block, 8u);
+  EXPECT_EQ(squelch.config().noise_blocks, 128u);
+  // The floor holds until the new history is full, then follows it.
+  floor_after(squelch, gaussian(8 * 127, -20.0, 13));
+  EXPECT_EQ(*squelch.noise_floor_db(), before);
+  floor_after(squelch, gaussian(8 * 128, -20.0, 14));
+  EXPECT_NEAR(*squelch.noise_floor_db(), -20.0, 0.7);
+  // The same count keeps the history.
+  squelch.set_noise_window(16, 128);
+  floor_after(squelch, gaussian(16, -60.0, 15));
+  EXPECT_NEAR(*squelch.noise_floor_db(), -20.0, 0.7);
+  EXPECT_THROW(squelch.set_noise_window(0, 16), std::invalid_argument);
+  EXPECT_THROW(squelch.set_noise_window(16, 0), std::invalid_argument);
+  EXPECT_THROW(squelch.set_noise_window(16, MAX_NOISE_BLOCKS + 1),
+               std::invalid_argument);
+  EXPECT_EQ(squelch.config().noise_block, 16u);
+  PowerSquelch absolute({.alpha = 1.0});
+  absolute.set_noise_window(4, 4);
+  EXPECT_EQ(absolute.config().noise_blocks, 4u);
+  EXPECT_FALSE(absolute.warming_up());
+  EXPECT_FALSE(absolute.noise_floor_db());
+}
+
+// Bursts of full scale at the given [start, end) ranges, zero elsewhere.
+std::vector<cf> bursts(size_t n, std::vector<std::pair<size_t, size_t>> on) {
+  std::vector<cf> out(n, cf(0));
+  for (const auto &[a, b] : on) {
+    for (size_t i = a; i < b; ++i) {
+      out[i] = cf(1.0f, 0.0f);
+    }
+  }
+  return out;
+}
+
+std::vector<cf> gated_by(const std::vector<cf> &in,
+                         std::vector<std::pair<size_t, size_t>> open) {
+  std::vector<cf> out(in.size(), cf(0));
+  for (const auto &[a, b] : open) {
+    for (size_t i = a; i < b; ++i) {
+      out[i] = in[i];
+    }
+  }
+  return out;
+}
+
+TEST(SquelchAhead, PreOpensAheadOfTheTriggerAcrossSplits) {
+  constexpr size_t items = 400;
+  // A marker before each burst shows the items opened ahead pass whole.
+  auto in = bursts(items, {{50, 60}, {200, 205}, {3, 6}});
+  for (size_t i : {45u, 41u, 195u, 0u}) {
+    in[i] = cf(0.0f, 0.01f);
+  }
+  const SquelchConfig c{.threshold_db = -10.0, .alpha = 1.0, .pre = 8};
+  const auto want = gated_by(in, {{0, 6}, {42, 60}, {192, 205}});
+  const std::vector<Edge> want_edges{{0, Edge::SOB},   {6, Edge::EOB},
+                                     {42, Edge::SOB},  {60, Edge::EOB},
+                                     {192, Edge::SOB}, {205, Edge::EOB}};
+  for (const auto &sizes :
+       {std::vector<size_t>{items}, {1}, {7, 0, 3}, random_sizes(4, 30)}) {
+    for (size_t gate_max : {size_t{1}, size_t{5}, SIZE_MAX}) {
+      auto data = in;
+      PowerSquelch squelch(c);
+      EXPECT_EQ(run_ahead(squelch, data, sizes, gate_max), want_edges);
+      EXPECT_EQ(data, want);
+      EXPECT_EQ(squelch.opens(), 3u);
+      EXPECT_EQ(squelch.passed(), 6u + 18u + 13u);
+    }
+  }
+}
+
+TEST(SquelchAhead, FinalItemsStayClosed) {
+  auto in = bursts(100, {{40, 45}});
+  auto data = in;
+  PowerSquelch squelch({.threshold_db = -10.0, .alpha = 1.0, .pre = 10});
+  std::vector<void *> first{data.data()};
+  squelch.analyse(v1::CF32, first, 35, std::nullopt);
+  EXPECT_EQ(squelch.ready(), 25u);
+  // Flushed: the items analysed are final, so the burst after them
+  // opens only from the first that is not.
+  squelch.flush();
+  EXPECT_EQ(squelch.ready(), 35u);
+  std::vector<void *> rest{data.data() + 35};
+  squelch.analyse(v1::CF32, rest, 65, std::nullopt);
+  squelch.flush();
+  std::vector<Edge> edges;
+  squelch.gate(v1::CF32, first, 100, edges);
+  EXPECT_EQ(edges, (std::vector<Edge>{{35, Edge::SOB}, {45, Edge::EOB}}));
+  EXPECT_EQ(data, gated_by(in, {{35, 45}}));
+}
+
+TEST(SquelchAhead, MinOpenAndHold) {
+  constexpr size_t items = 200;
+  const auto in = gaussian(items, -3.0, 16);
+  auto trig = bursts(items, {{20, 21}, {30, 31}, {100, 101}, {104, 105}});
+  const auto run = [&](SquelchConfig c) {
+    auto t = trig, d = in;
+    PowerSquelch squelch(c);
+    const auto edges =
+        run_split(squelch, v1::CF32, std::vector<std::vector<cf> *>{&t, &d},
+                  items, {3, 17}, 0);
+    EXPECT_EQ(d, gated_by(in, [&] {
+                std::vector<std::pair<size_t, size_t>> open;
+                for (size_t i = 0; i < edges.size(); i += 2) {
+                  open.emplace_back(edges[i].index, edges[i + 1].index);
+                }
+                return open;
+              }()));
+    return edges;
+  };
+  // Open at least 15 items from the trigger: the second burst falls in
+  // the first opening and the last one extends it.
+  EXPECT_EQ(run({.threshold_db = -10.0, .alpha = 1.0, .min_open = 15}),
+            (std::vector<Edge>{{20, Edge::SOB},
+                               {35, Edge::EOB},
+                               {100, Edge::SOB},
+                               {115, Edge::EOB}}));
+  // Hold restarts on each burst; min_open bounds the opening from below.
+  EXPECT_EQ(
+      run({.threshold_db = -10.0, .alpha = 1.0, .hold = 6, .min_open = 3}),
+      (std::vector<Edge>{{20, Edge::SOB},
+                         {27, Edge::EOB},
+                         {30, Edge::SOB},
+                         {37, Edge::EOB},
+                         {100, Edge::SOB},
+                         {111, Edge::EOB}}));
+  // min_open 1 opens as GNU Radio does, with edges where the output opens
+  // and closes.
+  EXPECT_EQ(run({.threshold_db = -10.0, .alpha = 1.0, .pre = 0, .min_open = 1}),
+            (std::vector<Edge>{{20, Edge::SOB},
+                               {21, Edge::EOB},
+                               {30, Edge::SOB},
+                               {31, Edge::EOB},
+                               {100, Edge::SOB},
+                               {101, Edge::EOB},
+                               {104, Edge::SOB},
+                               {105, Edge::EOB}}));
+  PowerSquelch ramped(
+      {.threshold_db = -10.0, .alpha = 1.0, .ramp = 2, .min_open = 10});
+  auto t = trig;
+  const auto edges = run_split(ramped, v1::CF32,
+                               std::vector<std::vector<cf> *>{&t}, items, {9});
+  // The first item opening has gain zero; min_open reaches item 30, whose
+  // burst keeps it open, so the decay starts at 31.
+  ASSERT_GE(edges.size(), 2u);
+  EXPECT_EQ(edges[0], (Edge{21, Edge::SOB}));
+  EXPECT_EQ(edges[1], (Edge{33, Edge::EOB}));
+}
+
+TEST(SquelchAhead, SettersAndErrors) {
+  EXPECT_FALSE(extended({}));
+  EXPECT_TRUE(extended({.pre = 1}));
+  EXPECT_TRUE(extended({.min_open = 1}));
+  EXPECT_TRUE(extended({.reference = Reference::NOISE_FLOOR}));
+  EXPECT_THROW(PowerSquelch({.alpha = 1.0, .ramp = 2, .pre = 1}),
+               std::invalid_argument);
+  EXPECT_THROW(PowerSquelch({.alpha = 1.0,
+                             .reference = Reference::NOISE_FLOOR,
+                             .noise_block = 0}),
+               std::invalid_argument);
+  EXPECT_THROW(PowerSquelch({.alpha = 1.0,
+                             .reference = Reference::NOISE_FLOOR,
+                             .noise_blocks = MAX_NOISE_BLOCKS + 1}),
+               std::invalid_argument);
+  PowerSquelch ramped({.alpha = 1.0, .ramp = 2});
+  EXPECT_THROW(ramped.set_pre(1), std::invalid_argument);
+  ramped.set_pre(0);
+
+  std::vector<cf> data(20, cf(1.0f, 0.0f));
+  std::vector<void *> ptrs{data.data()};
+  std::vector<Edge> edges;
+  PowerSquelch squelch({.threshold_db = -10.0, .alpha = 1.0, .pre = 4});
+  EXPECT_THROW(squelch.process(v1::CF32, ptrs, 20, std::nullopt, edges),
+               std::logic_error);
+  squelch.analyse(v1::CF32, ptrs, 10, std::nullopt);
+  EXPECT_EQ(squelch.ready(), 6u);
+  EXPECT_THROW(squelch.gate(v1::CF32, ptrs, 7, edges), std::invalid_argument);
+  EXPECT_THROW(squelch.gate(v1::FORMAT_UNSPECIFIED, ptrs, 1, edges),
+               std::invalid_argument);
+  // A shorter pre makes more final at once; a longer one cannot undo it.
+  squelch.set_pre(1);
+  EXPECT_EQ(squelch.ready(), 9u);
+  squelch.set_pre(8);
+  EXPECT_EQ(squelch.ready(), 9u);
+  squelch.set_min_open(3);
+  EXPECT_EQ(squelch.config().min_open, 3u);
+  squelch.gate(v1::CF32, ptrs, 9, edges);
+  EXPECT_EQ(edges, (std::vector<Edge>{{0, Edge::SOB}}));
+  squelch.reset();
+  EXPECT_EQ(squelch.ready(), 0u);
+}
+
 } // namespace
 } // namespace sdrstream::dsp
