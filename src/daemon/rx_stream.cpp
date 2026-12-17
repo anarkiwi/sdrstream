@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace sdrstreamd {
@@ -43,6 +45,33 @@ unsigned hold_items(double seconds, double rate) {
                                             : static_cast<unsigned>(items);
 }
 
+// As hold_items, but a positive duration is at least one item.
+unsigned some_items(double seconds, double rate) {
+  return seconds > 0.0 ? std::max(1u, hold_items(seconds, rate)) : 0u;
+}
+
+constexpr double kNoiseBlockSeconds = 50e-6;
+constexpr unsigned kMinNoiseBlock = 16;
+constexpr double kDefaultNoiseWindow = 0.5;
+constexpr double kMaxNoiseWindow = 10.0;
+constexpr double kMaxPre = 1.0;
+
+bool needs_rate(const v1::Squelch &squelch) {
+  return squelch.reference() == v1::Squelch::NOISE_FLOOR ||
+         squelch.pre() > 0.0 || squelch.min_open() > 0.0;
+}
+
+// The noise floor estimate's block size and count at rate.
+std::pair<unsigned, unsigned> noise_window(double seconds, double rate) {
+  const unsigned block =
+      std::max(kMinNoiseBlock, hold_items(kNoiseBlockSeconds, rate));
+  const double blocks = std::ceil(seconds * rate / block);
+  return {block, static_cast<unsigned>(std::clamp(
+                     blocks, 1.0, static_cast<double>(dsp::MAX_NOISE_BLOCKS)))};
+}
+
+bool finite_non_negative(double v) { return v >= 0.0 && std::isfinite(v); }
+
 v1::Value nil() {
   v1::Value v;
   v.mutable_nil();
@@ -69,6 +98,23 @@ void check_squelch(const v1::Squelch &squelch,
   if (squelch.ramp() > dsp::MAX_RAMP) {
     invalid("ramp longer than " + std::to_string(dsp::MAX_RAMP) + " samples");
   }
+  if (!v1::Squelch::Reference_IsValid(squelch.reference())) {
+    invalid("unknown reference");
+  }
+  if (!finite_non_negative(squelch.noise_window()) ||
+      squelch.noise_window() > kMaxNoiseWindow) {
+    invalid("noise_window must be from 0 to " +
+            std::to_string(kMaxNoiseWindow) + " seconds");
+  }
+  if (!finite_non_negative(squelch.pre()) || squelch.pre() > kMaxPre) {
+    invalid("pre must be from 0 to " + std::to_string(kMaxPre) + " seconds");
+  }
+  if (squelch.pre() > 0.0 && squelch.ramp() > 0) {
+    invalid("pre needs ramp 0");
+  }
+  if (!finite_non_negative(squelch.min_open())) {
+    invalid("min_open must be a non-negative number of seconds");
+  }
   if (squelch.has_trigger_channel() &&
       std::find(channels.begin(), channels.end(), squelch.trigger_channel()) ==
           channels.end()) {
@@ -82,12 +128,25 @@ v1::Squelch resolve_squelch(const v1::Squelch &squelch,
                             double rate) {
   check_squelch(squelch, channels);
   auto out = squelch;
+  const bool known = rate > 0.0 && std::isfinite(rate);
   if (squelch.alpha() == 0.0) {
-    if (!(rate > 0.0) || !std::isfinite(rate)) {
+    if (!known) {
       throw CommandError(v1::Error::FAILED_PRECONDITION,
                          "squelch: tau needs the channel's sample rate");
     }
     out.set_alpha(dsp::alpha_from_tau(squelch.tau(), rate));
+  }
+  if (needs_rate(squelch) && !known) {
+    throw CommandError(v1::Error::FAILED_PRECONDITION,
+                       "squelch: noise floor, pre and min_open need the "
+                       "channel's sample rate");
+  }
+  if (squelch.reference() == v1::Squelch::REFERENCE_UNSPECIFIED) {
+    out.set_reference(v1::Squelch::ABSOLUTE);
+  }
+  if (squelch.reference() == v1::Squelch::NOISE_FLOOR &&
+      squelch.noise_window() == 0.0) {
+    out.set_noise_window(kDefaultNoiseWindow);
   }
   return out;
 }
@@ -118,11 +177,20 @@ RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
           channels_.begin());
     }
     squelch_rate_ = rate;
-    squelch_ = std::make_unique<dsp::PowerSquelch>(
-        dsp::SquelchConfig{.threshold_db = sq.threshold_db(),
-                           .alpha = squelch_cfg_->alpha(),
-                           .ramp = sq.ramp(),
-                           .hold = rate > 0 ? hold_items(sq.hold(), rate) : 0});
+    const auto &r = *squelch_cfg_;
+    dsp::SquelchConfig c{
+        .threshold_db = r.threshold_db(), .alpha = r.alpha(), .ramp = r.ramp()};
+    if (rate > 0) {
+      c.hold = hold_items(r.hold(), rate);
+      c.pre = some_items(r.pre(), rate);
+      c.min_open = some_items(r.min_open(), rate);
+    }
+    if (r.reference() == v1::Squelch::NOISE_FLOOR) {
+      c.reference = dsp::Reference::NOISE_FLOOR;
+      std::tie(c.noise_block, c.noise_blocks) =
+          noise_window(r.noise_window(), rate);
+    }
+    squelch_ = std::make_unique<dsp::PowerSquelch>(c);
   }
   int type = ZMQ_PUB;
   switch (z.socket()) {
@@ -321,15 +389,20 @@ void RxStream::set_squelch_rate(double rate) {
     squelch_->set_alpha(dsp::alpha_from_tau(sq.tau(), rate));
   }
   squelch_->set_hold(hold_items(sq.hold(), rate));
+  squelch_->set_pre(some_items(sq.pre(), rate));
+  squelch_->set_min_open(some_items(sq.min_open(), rate));
+  if (sq.reference() == v1::Squelch::NOISE_FLOOR) {
+    const auto [block, blocks] = noise_window(sq.noise_window(), rate);
+    squelch_->set_noise_window(block, blocks);
+  }
 }
 
-void RxStream::gate(const Item &item, std::vector<std::string> &channels,
-                    std::vector<RxTag> &tags) {
+void RxStream::analyse(const Item &item, Raw &raw) {
   const auto &c = *item.chunk;
-  const bool tagged = squelch_cfg_->tags();
   if (item.restart) {
-    if (squelch_tagged_open_ && tagged) {
-      tags.push_back(
+    release(true);
+    if (squelch_tagged_open_ && squelch_cfg_->tags()) {
+      raw.tags.push_back(
           {c.offset, std::string(wire::SQUELCH_EOB), nil(), std::nullopt});
     }
     squelch_tagged_open_ = false;
@@ -337,14 +410,12 @@ void RxStream::gate(const Item &item, std::vector<std::string> &channels,
   }
   // Where the reference channel's rate changes within the chunk.
   std::vector<std::pair<size_t, double>> changes;
-  for (const auto *list : {&c.tags, &item.extra}) {
-    for (const auto &t : *list) {
-      if (t.key == wire::RX_RATE && t.value.has_d() && t.offset > c.offset &&
-          t.offset < c.offset + c.n &&
-          (!t.channel || *t.channel == squelch_ref_)) {
-        changes.emplace_back(static_cast<size_t>(t.offset - c.offset),
-                             t.value.d());
-      }
+  for (const auto &t : raw.tags) {
+    if (t.key == wire::RX_RATE && t.value.has_d() && t.offset > c.offset &&
+        t.offset < c.offset + c.n &&
+        (!t.channel || *t.channel == squelch_ref_)) {
+      changes.emplace_back(static_cast<size_t>(t.offset - c.offset),
+                           t.value.d());
     }
   }
   std::stable_sort(
@@ -354,46 +425,83 @@ void RxStream::gate(const Item &item, std::vector<std::string> &channels,
     set_squelch_rate(it->second);
   }
   const auto size = wire::sample_size(wire_format_);
-  std::vector<void *> ptrs(channels.size());
-  std::vector<dsp::Edge> edges;
+  std::vector<void *> ptrs(raw.channels.size());
   size_t from = 0;
   for (size_t k = 0; k <= changes.size(); ++k) {
     const size_t to = k < changes.size() ? changes[k].first : c.n;
-    for (size_t ch = 0; ch < channels.size(); ++ch) {
-      ptrs[ch] = channels[ch].data() + from * size;
+    for (size_t ch = 0; ch < raw.channels.size(); ++ch) {
+      ptrs[ch] = raw.channels[ch].data() + from * size;
     }
-    edges.clear();
-    squelch_->process(wire_format_, ptrs, to - from, trigger_, edges);
-    for (const auto &e : edges) {
-      squelch_tagged_open_ = e.kind == dsp::Edge::SOB;
-      if (tagged) {
-        tags.push_back(
-            {c.offset + from + e.index,
-             std::string(e.kind == dsp::Edge::SOB ? wire::SQUELCH_SOB
-                                                  : wire::SQUELCH_EOB),
-             nil(), std::nullopt});
-      }
-    }
+    squelch_->analyse(wire_format_, ptrs, to - from, trigger_);
     if (k < changes.size()) {
       set_squelch_rate(changes[k].second);
     }
     from = to;
   }
-  squelch_passed_ = squelch_->passed();
-  squelch_opens_ = squelch_->opens();
 }
 
-RxStream::Out RxStream::convert(const Item &item) {
+void RxStream::release(bool flush) {
+  if (flush) {
+    squelch_->flush();
+  }
+  const auto size = wire::sample_size(wire_format_);
+  const bool tagged = squelch_cfg_->tags();
+  std::vector<void *> ptrs;
+  std::vector<dsp::Edge> edges;
+  for (size_t ready = squelch_->ready(); ready > 0 && !pending_.empty();) {
+    auto &front = pending_.front();
+    Raw part;
+    if (front.n <= ready) {
+      part = std::move(front);
+      pending_.pop_front();
+    } else {
+      part.offset = front.offset;
+      part.n = ready;
+      for (auto &ch : front.channels) {
+        part.channels.push_back(ch.substr(0, ready * size));
+        ch.erase(0, ready * size);
+      }
+      const auto split = std::stable_partition(
+          front.tags.begin(), front.tags.end(),
+          [&](const RxTag &t) { return t.offset < front.offset + ready; });
+      part.tags.assign(std::make_move_iterator(front.tags.begin()),
+                       std::make_move_iterator(split));
+      front.tags.erase(front.tags.begin(), split);
+      front.offset += ready;
+      front.n -= ready;
+    }
+    ready -= part.n;
+    ptrs.clear();
+    for (auto &ch : part.channels) {
+      ptrs.push_back(ch.data());
+    }
+    edges.clear();
+    squelch_->gate(wire_format_, ptrs, part.n, edges);
+    for (const auto &e : edges) {
+      squelch_tagged_open_ = e.kind == dsp::Edge::SOB;
+      if (tagged) {
+        part.tags.push_back(
+            {part.offset + e.index,
+             std::string(e.kind == dsp::Edge::SOB ? wire::SQUELCH_SOB
+                                                  : wire::SQUELCH_EOB),
+             nil(), std::nullopt});
+      }
+    }
+    append(emit(std::move(part)));
+  }
+  squelch_passed_ = squelch_->passed();
+  squelch_opens_ = squelch_->opens();
+  squelch_floor_db_ = squelch_->noise_floor_db().value_or(
+      std::numeric_limits<double>::quiet_NaN());
+}
+
+RxStream::Raw RxStream::convert(const Item &item) const {
   const auto &c = *item.chunk;
-  Out out;
-  out.offset = c.offset - base_;
-  out.n = c.n;
-  const size_t endpoints = sockets_.size();
-  out.bytes.resize(endpoints);
-  out.tags.resize(endpoints);
+  Raw raw;
+  raw.offset = c.offset;
+  raw.n = c.n;
   const auto host_size = wire::sample_size(c.format);
   const auto wire_size = wire::sample_size(wire_format_);
-  std::vector<std::string> converted;
   for (const auto ch : channels_) {
     const auto it = std::find(c.channels.begin(), c.channels.end(), ch);
     std::string buf(c.n * wire_size, '\0');
@@ -403,32 +511,39 @@ RxStream::Out RxStream::convert(const Item &item) {
         wire::convert(c.format, src.data(), wire_format_, buf.data(), c.n);
       }
     }
-    converted.push_back(std::move(buf));
+    raw.channels.push_back(std::move(buf));
   }
-  std::vector<RxTag> gated;
-  if (squelch_ && c.n > 0) {
-    gate(item, converted, gated);
-  }
+  raw.tags = c.tags;
+  raw.tags.insert(raw.tags.end(), item.extra.begin(), item.extra.end());
+  return raw;
+}
+
+RxStream::Out RxStream::emit(Raw raw) const {
+  Out out;
+  out.offset = raw.offset - base_;
+  out.n = raw.n;
+  const size_t endpoints = sockets_.size();
+  out.bytes.resize(endpoints);
+  out.tags.resize(endpoints);
+  const auto wire_size = wire::sample_size(wire_format_);
   if (interleaved_) {
     std::vector<const void *> ptrs;
-    for (const auto &b : converted) {
+    for (const auto &b : raw.channels) {
       ptrs.push_back(b.data());
     }
-    out.bytes[0].resize(c.n * wire_size * channels_.size());
-    if (c.n > 0) {
-      wire::interleave(ptrs, wire_size, out.bytes[0].data(), c.n);
+    out.bytes[0].resize(raw.n * wire_size * channels_.size());
+    if (raw.n > 0) {
+      wire::interleave(ptrs, wire_size, out.bytes[0].data(), raw.n);
     }
   } else {
-    out.bytes = std::move(converted);
+    out.bytes = std::move(raw.channels);
   }
   for (size_t e = 0; e < endpoints; ++e) {
-    for (const auto *list : {&c.tags, &item.extra, &std::as_const(gated)}) {
-      for (const auto &t : *list) {
-        if (wanted(t, e)) {
-          auto copy = t;
-          copy.offset -= base_;
-          out.tags[e].push_back(std::move(copy));
-        }
+    for (const auto &t : raw.tags) {
+      if (wanted(t, e)) {
+        auto copy = t;
+        copy.offset -= base_;
+        out.tags[e].push_back(std::move(copy));
       }
     }
     std::stable_sort(
@@ -529,13 +644,23 @@ void RxStream::append(Out out) {
 }
 
 void RxStream::process(const Item &item) {
-  if (!item.chunk) {
-    if (held_.n > 0) {
-      send(held_, held_.n);
-    }
-    return;
+  if (squelch_ && (!item.chunk || item.chunk->n == 0)) {
+    release(true);
   }
-  append(convert(item));
+  if (item.chunk) {
+    auto raw = convert(item);
+    if (!squelch_ || raw.n == 0) {
+      append(emit(std::move(raw)));
+    } else {
+      analyse(item, raw);
+      pending_.push_back(std::move(raw));
+      release(item.chunk->idle);
+    }
+  }
+  // No items follow until the radio streams again: send what is held.
+  if ((!item.chunk || item.chunk->idle) && held_.n > 0) {
+    send(held_, held_.n);
+  }
 }
 
 void RxStream::loop() {
@@ -564,6 +689,9 @@ v1::StreamStats RxStream::stats() const {
   s.set_dropped_messages(dropped_);
   s.set_squelch_open_items(squelch_passed_);
   s.set_squelch_opens(squelch_opens_);
+  if (const double floor = squelch_floor_db_; !std::isnan(floor)) {
+    s.set_squelch_noise_floor_db(floor);
+  }
   std::lock_guard lock(rate_m_);
   const bool idle = host_now_ns() - window_start_ns_ > 2 * kRateWindowNs;
   s.set_items_per_second(idle ? 0.0 : rate_);

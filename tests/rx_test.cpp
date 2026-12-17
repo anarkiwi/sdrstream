@@ -1,6 +1,7 @@
 #include "rx_util.hpp"
 #include "sdrstream/dsp/squelch.hpp"
 #include "sdrstreamd/core.hpp"
+#include "sdrstreamd/rx_stream.hpp"
 #include "sim_signal.hpp"
 #include "test_util.hpp"
 
@@ -10,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 
 using namespace sdrstream::test;
 using namespace std::chrono_literals;
@@ -655,6 +657,273 @@ TEST_F(RxTest, SquelchFollowsTheRate) {
   EXPECT_GT(want.size(), 20u);
 }
 
+// An extended squelch run over samples by the library: analysed whole,
+// flushed, then gated, with its edges as absolute offsets from first.
+Gated gate_ahead(std::vector<cf> samples,
+                 const sdrstream::dsp::SquelchConfig &c, uint64_t first = 0) {
+  sdrstream::dsp::PowerSquelch squelch(c);
+  std::vector<void *> ptrs{samples.data()};
+  squelch.analyse(v1::CF32, ptrs, samples.size(), std::nullopt);
+  squelch.flush();
+  std::vector<sdrstream::dsp::Edge> edges;
+  squelch.gate(v1::CF32, ptrs, samples.size(), edges);
+  Gated g{std::move(samples), {}};
+  for (const auto &e : edges) {
+    g.edges.emplace_back(first + e.index, e.kind == sdrstream::dsp::Edge::SOB
+                                              ? "squelch_sob"
+                                              : "squelch_eob");
+  }
+  return g;
+}
+
+// Every message's items follow the previous message's, none repeated.
+void expect_contiguous(RxCollector &rx) {
+  std::optional<uint64_t> end;
+  for (const auto &m : rx.messages()) {
+    if (m.n == 0) {
+      continue;
+    }
+    if (end) {
+      EXPECT_EQ(m.offset, *end);
+    }
+    end = m.offset + m.n;
+  }
+}
+
+const std::string kAhead =
+    "reference: NOISE_FLOOR, threshold_db: 10, tau: 1e-6, hold: 8e-6, pre: "
+    "1e-5, min_open: 1.25e-4, noise_window: 0.01, tags: true";
+
+TEST_F(RxTest, SquelchAheadKeepsOffsetsAndTags) {
+  constexpr size_t kItems = 40000;
+  open("rx_mode: MANUAL, " + kAdsb + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CF32, zmq: {socket: PUSH, tags: true}");
+  const auto sq = create("sq", "wire_format: CF32, zmq: {socket: PUSH, tags: "
+                               "true, squelch: {" +
+                                   kAhead + "}}");
+  const auto packed =
+      create("packed", "wire_format: CF32, zmq: {socket: PUSH, tags: true, "
+                       "items_per_message: 777, squelch: {" +
+                           kAhead + "}}");
+  ASSERT_TRUE(sq.has_squelch());
+  EXPECT_EQ(sq.squelch().reference(), v1::Squelch::NOISE_FLOOR);
+  EXPECT_DOUBLE_EQ(sq.squelch().noise_window(), 0.01);
+  EXPECT_DOUBLE_EQ(sq.squelch().pre(), 1e-5);
+  EXPECT_DOUBLE_EQ(sq.squelch().min_open(), 1.25e-4);
+  RxCollector a(plain.endpoints(0), 8);
+  RxCollector b(sq.endpoints(0), 8);
+  RxCollector p(packed.endpoints(0), 8);
+  for (const auto *id : {"plain", "sq", "packed"}) {
+    start(id);
+  }
+  ASSERT_TRUE(call("stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                   "num_samples: " +
+                   std::to_string(kItems) + "}")
+                  .has_ok());
+  // The burst's end makes the stream idle, which sends the held items.
+  for (auto *rx : {&a, &b, &p}) {
+    ASSERT_TRUE(rx->wait_items(kItems));
+  }
+  const auto da = a.contiguous(0, kItems);
+  const auto db = b.contiguous(0, kItems);
+  const auto dp = p.contiguous(0, kItems);
+  ASSERT_TRUE(da && db && dp);
+  for (auto *rx : {&b, &p}) {
+    expect_contiguous(*rx);
+  }
+  const auto in = as_cf32(*da);
+  const auto want =
+      gate_ahead(in, {.threshold_db = 10,
+                      .alpha = sdrstream::dsp::alpha_from_tau(1e-6, kRate),
+                      .hold = 8,
+                      .reference = sdrstream::dsp::Reference::NOISE_FLOOR,
+                      .noise_block = 50,
+                      .noise_blocks = 200,
+                      .pre = 10,
+                      .min_open = 125});
+  EXPECT_TRUE(as_cf32(*db) == want.samples);
+  EXPECT_TRUE(*dp == *db);
+  EXPECT_EQ(squelch_tags(b), want.edges);
+  EXPECT_EQ(squelch_tags(p), want.edges);
+  // Open while the floor is learnt, then for each frame alone, from pre
+  // items ahead of it.
+  ASSERT_GE(want.edges.size(), 2u * 10);
+  EXPECT_EQ(want.edges[0],
+            std::make_pair(uint64_t{0}, std::string("squelch_sob")));
+  EXPECT_EQ(want.edges[1],
+            std::make_pair(uint64_t{10000}, std::string("squelch_eob")));
+  for (size_t i = 2; i + 1 < want.edges.size(); i += 2) {
+    const auto open = want.edges[i].first;
+    // At least pre and min_open; the hold follows the frame's last pulse.
+    EXPECT_GE(want.edges[i + 1].first - open, 10u + 125u) << open;
+    EXPECT_LE(want.edges[i + 1].first - open, 10u + 120u + 8u + 5u) << open;
+    EXPECT_EQ(in[open + 9], cf(want.samples[open + 9])) << open;
+    EXPECT_LT(std::abs(in[open + 9]), 0.05f) << open;
+  }
+  // Other tags are where they are on the plain stream.
+  for (auto *rx : {&b, &p}) {
+    EXPECT_EQ(offsets(rx->tags("rx_time")), offsets(a.tags("rx_time")));
+    EXPECT_EQ(offsets(rx->tags("rx_rate")), offsets(a.tags("rx_rate")));
+    EXPECT_EQ(offsets(rx->tags("rx_eob")), offsets(a.tags("rx_eob")));
+  }
+
+  std::optional<v1::StreamStats> stats;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto status = core_->status();
+    for (const auto &st : status.streams()) {
+      if (st.stream_id() == "sq" && st.stats().items() == kItems) {
+        stats = st.stats();
+      }
+    }
+    if (stats) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  ASSERT_TRUE(stats);
+  ASSERT_TRUE(stats->has_squelch_noise_floor_db());
+  EXPECT_LT(stats->squelch_noise_floor_db(), -35.0);
+  EXPECT_GT(stats->squelch_noise_floor_db(), -50.0);
+  EXPECT_EQ(stats->squelch_opens(), want.edges.size() / 2);
+  const auto status = core_->status();
+  for (const auto &st : status.streams()) {
+    if (st.stream_id() == "plain") {
+      EXPECT_FALSE(st.stats().has_squelch_noise_floor_db());
+    }
+  }
+}
+
+TEST_F(RxTest, SquelchAheadSendsHeldItemsOnStop) {
+  open(kAdsb + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CF32, zmq: {socket: PUSH, tags: true}");
+  const auto sq = create(
+      "sq", "wire_format: CF32, zmq: {socket: PUSH, tags: true, squelch: "
+            "{threshold_db: -20, alpha: 0.5, pre: 1e-3, tags: true}}");
+  RxCollector a(plain.endpoints(0), 8);
+  RxCollector b(sq.endpoints(0), 8);
+  start("plain");
+  start("sq");
+  ASSERT_TRUE(b.wait_items(20000));
+  ASSERT_TRUE(call("stream_stop: {stream_id: sq}").has_ok());
+  // The held items follow the stop: the stream ends where a chunk did.
+  std::this_thread::sleep_for(200ms);
+  const auto msgs = b.messages();
+  ASSERT_FALSE(msgs.empty());
+  const auto end = msgs.back().offset + msgs.back().n;
+  ASSERT_TRUE(a.wait_items(end));
+  std::set<uint64_t> ends;
+  for (const auto &m : a.messages()) {
+    ends.insert(m.offset + m.n);
+  }
+  EXPECT_TRUE(ends.count(end)) << end;
+  expect_contiguous(b);
+  const auto first = msgs.front().offset;
+  const auto in = a.contiguous(first, end - first);
+  const auto out = b.contiguous(first, end - first);
+  ASSERT_TRUE(in && out);
+  const auto want = gate_ahead(
+      as_cf32(*in), {.threshold_db = -20, .alpha = 0.5, .pre = 1000}, first);
+  EXPECT_TRUE(as_cf32(*out) == want.samples);
+  EXPECT_EQ(squelch_tags(b), want.edges);
+  EXPECT_GE(want.edges.size(), 10u);
+}
+
+TEST_F(RxTest, SquelchAheadFollowsTheRate) {
+  open(kAdsb + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CF32, zmq: {socket: PUSH, tags: true}");
+  const auto sq = create(
+      "sq", "wire_format: CF32, zmq: {socket: PUSH, tags: true, squelch: "
+            "{reference: NOISE_FLOOR, threshold_db: 10, tau: 1e-5, hold: "
+            "2e-5, pre: 1e-5, min_open: 5e-5, noise_window: 0.01, tags: "
+            "true}}");
+  RxCollector a(plain.endpoints(0), 8);
+  RxCollector b(sq.endpoints(0), 8);
+  start("plain");
+  start("sq");
+  ASSERT_TRUE(b.wait_items(20000));
+  const auto r = call("at: {clock: DEVICE, rel_ns: 20000000}\n"
+                      "radio_configure: {radio_id: r, channels: [{channel: 0, "
+                      "rate: 2e6}]}");
+  ASSERT_TRUE(r.has_configure()) << r.DebugString();
+  ASSERT_TRUE(b.wait([](const auto &msgs) {
+    std::optional<uint64_t> k;
+    uint64_t end = 0;
+    for (const auto &m : msgs) {
+      for (const auto &t : m.tags) {
+        if (t.key == "rx_rate" && t.value.d() == 2e6 && !k) {
+          k = t.offset;
+        }
+      }
+      end = m.offset + m.n;
+    }
+    return k && end > *k + 40000;
+  }));
+  ASSERT_TRUE(call("stream_stop: {stream_id: sq}").has_ok());
+  const auto msgs = b.messages();
+  const auto first = msgs.front().offset;
+  const auto last = msgs.back().offset + msgs.back().n;
+  ASSERT_TRUE(a.wait_items(last));
+  const auto in = a.contiguous(first, last - first);
+  const auto out = b.contiguous(first, last - first);
+  ASSERT_TRUE(in && out);
+  const auto rates = b.tags("rx_rate");
+  const auto faster =
+      std::find_if(rates.begin(), rates.end(),
+                   [](const auto &t) { return t.value.d() == 2e6; });
+  ASSERT_NE(faster, rates.end());
+  const uint64_t k = faster->offset;
+
+  // At each rate: pre, min_open, hold, alpha and the noise block in items;
+  // the same number of blocks, so the history carries over.
+  auto samples = as_cf32(*in);
+  sdrstream::dsp::PowerSquelch squelch(
+      {.threshold_db = 10,
+       .alpha = sdrstream::dsp::alpha_from_tau(1e-5, kRate),
+       .hold = 20,
+       .reference = sdrstream::dsp::Reference::NOISE_FLOOR,
+       .noise_block = 50,
+       .noise_blocks = 200,
+       .pre = 10,
+       .min_open = 50});
+  std::vector<void *> ptrs{samples.data()};
+  std::vector<void *> rest{samples.data() + (k - first)};
+  squelch.analyse(v1::CF32, ptrs, k - first, std::nullopt);
+  squelch.set_alpha(sdrstream::dsp::alpha_from_tau(1e-5, 2e6));
+  squelch.set_hold(40);
+  squelch.set_pre(20);
+  squelch.set_min_open(100);
+  squelch.set_noise_window(100, 200);
+  squelch.analyse(v1::CF32, rest, samples.size() - (k - first), std::nullopt);
+  squelch.flush();
+  std::vector<sdrstream::dsp::Edge> edges;
+  squelch.gate(v1::CF32, ptrs, samples.size(), edges);
+  std::vector<std::pair<uint64_t, std::string>> want;
+  for (const auto &e : edges) {
+    want.emplace_back(first + e.index, e.kind == sdrstream::dsp::Edge::SOB
+                                           ? "squelch_sob"
+                                           : "squelch_eob");
+  }
+  // Messages sent as the stream stopped (with the held items) may arrive
+  // after those compared, so the last pre items are left out.
+  const size_t compared = samples.size() - 20;
+  const auto got_samples = as_cf32(*out);
+  EXPECT_TRUE(std::equal(got_samples.begin(),
+                         got_samples.begin() + static_cast<long>(compared),
+                         samples.begin()));
+  auto got = squelch_tags(b);
+  std::erase_if(got,
+                [&](const auto &t) { return t.first >= first + compared; });
+  std::erase_if(want,
+                [&](const auto &t) { return t.first >= first + compared; });
+  EXPECT_EQ(got, want);
+  EXPECT_GT(want.size(), 20u);
+  expect_contiguous(b);
+}
+
 TEST_F(RxTest, InvalidSquelchIsRejected) {
   open(kTwoChannels);
   const auto bad = [&](const std::string &squelch) {
@@ -671,6 +940,14 @@ TEST_F(RxTest, InvalidSquelchIsRejected) {
   EXPECT_EQ(bad("alpha: 0.1, hold: -1"), v1::Error::INVALID_ARGUMENT);
   EXPECT_EQ(bad("alpha: 0.1, ramp: 2000000"), v1::Error::INVALID_ARGUMENT);
   EXPECT_EQ(bad("alpha: 0.1, trigger_channel: 1"), v1::Error::INVALID_ARGUMENT);
+  for (const auto *field :
+       {"pre: -1", "pre: .nan", "pre: 1.5", "pre: 1e-5, ramp: 2",
+        "min_open: -1", "min_open: .inf", "noise_window: -1",
+        "noise_window: .nan", "noise_window: 11"}) {
+    EXPECT_EQ(bad(std::string("alpha: 0.1, ") + field),
+              v1::Error::INVALID_ARGUMENT)
+        << field;
+  }
   EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX, "
                   "zmq: {squelch: {alpha: 0.1}}}"),
             v1::Error::UNSUPPORTED);
@@ -679,6 +956,35 @@ TEST_F(RxTest, InvalidSquelchIsRejected) {
                                "trigger_channel: 1}}");
   EXPECT_EQ(ok.squelch().trigger_channel(), 1u);
   EXPECT_DOUBLE_EQ(ok.squelch().alpha(), 1.0);
+  EXPECT_EQ(ok.squelch().reference(), v1::Squelch::ABSOLUTE);
+  EXPECT_EQ(ok.squelch().noise_window(), 0.0);
+
+  // Without a rate, what is in seconds cannot be applied.
+  const auto code = [](const std::string &yaml, double rate) {
+    v1::Squelch sq;
+    sdrstream::yaml_text_to_message(yaml, sq);
+    try {
+      sdrstreamd::resolve_squelch(sq, {0}, rate);
+    } catch (const sdrstreamd::CommandError &e) {
+      return e.code();
+    }
+    return v1::Error::CODE_UNSPECIFIED;
+  };
+  for (const auto *yaml :
+       {"{alpha: 0.1, reference: NOISE_FLOOR}", "{alpha: 0.1, pre: 1e-5}",
+        "{alpha: 0.1, min_open: 1e-5}", "{tau: 1e-5}"}) {
+    EXPECT_EQ(code(yaml, 0), v1::Error::FAILED_PRECONDITION) << yaml;
+    EXPECT_EQ(code(yaml, 1e6), v1::Error::CODE_UNSPECIFIED) << yaml;
+  }
+  v1::Squelch odd;
+  odd.set_alpha(0.1);
+  odd.set_reference(static_cast<v1::Squelch::Reference>(7));
+  EXPECT_THROW(sdrstreamd::check_squelch(odd, {0}), sdrstreamd::CommandError);
+  v1::Squelch noise;
+  noise.set_alpha(0.1);
+  noise.set_reference(v1::Squelch::NOISE_FLOOR);
+  EXPECT_DOUBLE_EQ(sdrstreamd::resolve_squelch(noise, {0}, 1e6).noise_window(),
+                   0.5);
 }
 
 TEST_F(RxTest, DeviceTimedTuneTagsTheSampleWhereItTookEffect) {
