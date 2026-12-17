@@ -308,7 +308,7 @@ applied through the same paths when the stream allows control.
 
 | transport | direction | format |
 |---|---|---|
-| ZeroMQ PUB / PUSH | RX | GNU Radio `zeromq` sink framing; with `tags`, the pass_tags header and PMT-serialized tags before each message |
+| ZeroMQ PUB / PUSH | RX | GNU Radio `zeromq` sink framing; with `tags`, the pass_tags header and PMT-serialized tags before each message; optionally each message zstd-compressed |
 | ZeroMQ SUB / PULL | TX | the same framing from a GNU Radio sink; honours `tx_time`, `tx_sob`, `tx_eob` |
 | rtl_tcp | RX | `RTL0` header, CU8 samples, 5-byte client commands |
 
@@ -356,6 +356,32 @@ Each tag is sent once.
 BurstMeta{sob, eob, time_ns, tags})` converts from the caller's format, puts
 `tx_time` and `tx_sob` on the first sample and `tx_eob` on the last, and
 blocks up to a timeout when the socket's high water mark is reached.
+
+### Compression
+
+`ZmqTransport.compression` (`{codec: ZSTD, level: N}`) compresses a receive
+stream losslessly; without it messages are exactly as above, for GNU Radio.
+Each message, as it would be sent uncompressed (pass_tags header and tags,
+then items), becomes one zstd frame with its content size in the frame
+header. Frames are independent: no dictionary or state carries between
+messages, so a PUB late joiner, a dropped message or a reconnect costs
+nothing more than the message itself. Level 0 is zstd's level 1; negative
+levels trade ratio for speed. Each stream compresses in its sender thread,
+never in the radio's reader thread, with a reusable context.
+
+`StreamCreateReply.compression` is the compression applied, level
+resolved; a server that does not know the field returns it unset and sends
+uncompressed, so clients read with the reply's value. Compression on a
+transmit stream is `UNSUPPORTED`; a level outside zstd's range, or a level
+without a codec, `INVALID_ARGUMENT`. rtl_tcp is never compressed.
+`StreamStats.bytes` counts item bytes; `wire_bytes` counts bytes sent on
+the sockets, after compression. `StreamReaderConfig.compression` makes
+`libsdrstream-client` decompress, rejecting frames that are malformed, lack
+a content size or exceed 256 MiB; `StreamReader::wire_bytes()` and
+`message_bytes()` count what it received before and after decompression.
+How much a stream compresses depends on the signal: noise in the low bits
+of wide formats compresses little, quiet or narrowband signals in `cs16`
+or `cf32` much more.
 
 ### Transmit
 
@@ -459,7 +485,7 @@ so they are released however the command ends.
 | `radio close\|info -r ID` | |
 | `tune -r ID FREQ [--channel N] [--at WHEN]` | |
 | `time get\|set -r ID` | device time; `set now --pps` at the next PPS |
-| `stream create ID -r RADIO [--format] [--channels] [--layout] [--socket] [--endpoint] [--tags] \| [--rtltcp HOST:PORT --allow-control]` | |
+| `stream create ID -r RADIO [--format] [--channels] [--layout] [--socket] [--endpoint] [--tags] [--compress] \| [--rtltcp HOST:PORT --allow-control]` | |
 | `stream start\|stop\|delete ID` | |
 | `seq run FILE` | a YAML `Sequence`; prints its reply and progress |
 | `pending list`, `pending cancel ID` | timed commands and sequences |
@@ -477,6 +503,7 @@ Numbers take SI suffixes (`1090M`, `2.4M`, `100k`). `--at` is `+SECONDS`
 `rx` flags: `--format cf32|cs16|cs8|cu8`, `-o BASE|-` (`--raw` for a raw
 file), `--duration SECONDS` or `--nsamples N`, `--start-at +SECONDS|EPOCH`,
 `--data ENDPOINT`, `--socket push|pub`, `--tags/--no-tags`,
+`--compress none|zstd[:LEVEL]` (default none),
 `--description`, `--author`, `-q`, `--stall-timeout SECONDS` (default 10),
 `--retry N|forever` (default 0), `--retry-delay SECONDS` (default 1),
 `--retry-max-delay SECONDS` (default 30). It opens the radio, creates a tagged
@@ -486,10 +513,12 @@ ZeroMQ PUSH stream and reads it with `libsdrstream-client`. With
 radio has timed streams, else host scheduled. The data endpoint is
 `ipc://` beside the server's socket for a `unix:` server, else
 `tcp://*:0` reached at the server's host; `--data tcp://HOST:PORT` binds
-`tcp://*:PORT` on the server and connects to `HOST:PORT`. A progress line on
-stderr shows samples, rate, errors, drops, elapsed and remaining time; the
-rate counts from the first sample received, and reads `waiting` before it
-(e.g. until a timed start). When
+`tcp://*:PORT` on the server and connects to `HOST:PORT`. `--compress`
+asks for a compressed stream and reads it with the compression the server
+applied. A progress line on stderr shows samples, rate, errors, drops,
+the data rate on the wire (Mbps), the compression ratio when compressing,
+elapsed and remaining time; the rates count from the first sample
+received, and read `waiting` before it (e.g. until a timed start). When
 the reader of `-o -` exits, or on Ctrl-C, `rx` finishes the recording and
 exits 0.
 
@@ -712,13 +741,15 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 
 ## Testing
 
-- Unit tests (GoogleTest): framing and PMT encoding, rtl_tcp, format
-  conversion, scheduler, sequences, config parsing, SigMF, channel
+- Unit tests (GoogleTest): framing and PMT encoding, zstd message
+  compression (round trips, independent frames, malformed frames), rtl_tcp,
+  format conversion, scheduler, sequences, config parsing, SigMF, channel
   realignment.
 - End to end against `soapy_sim`: sessions over TCP and the Unix socket,
   `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
   barriers, driver access and restore, session cleanup, the synchronized
-  two-channel start. Transmit streams: the sim's capture holds exactly the
+  two-channel start, compressed and uncompressed streams of one radio
+  carrying the same samples and tags. Transmit streams: the sim's capture holds exactly the
   samples sent, timed bursts start at their device time, late bursts and
   underflows are reported, one and two channels, wire format conversion,
   SUB and connect, stop and delete. `tx`: SigMF of every datatype, repeats,
