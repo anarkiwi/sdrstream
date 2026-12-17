@@ -35,6 +35,7 @@ struct RxOptions {
   bool quiet = false;
   std::string socket = "push";
   std::string compress = "none";
+  SquelchOptions squelch;
   double timeout = 10;
   std::string retry = "0";
   double retry_delay = 1;
@@ -101,6 +102,8 @@ struct RxState {
   v1::SampleFormat wire_format = v1::CF32;
   v1::ZmqTransport::Socket socket = v1::ZmqTransport::PUSH;
   v1::Compression compression;
+  std::optional<v1::Squelch> squelch;
+  SquelchMeter squelch_meter;
   // Received across attempts, on the wire and decompressed.
   uint64_t wire_bytes = 0;
   uint64_t message_bytes = 0;
@@ -237,7 +240,13 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
   z->add_endpoints(bind_endpoint(o.data, ctx.server, unique));
   z->set_tags(o.tags);
   *z->mutable_compression() = st.compression;
+  if (st.squelch) {
+    *z->mutable_squelch() = *st.squelch;
+  }
   const auto created = call(*session, req, "stream create").stream_create();
+  const bool metered =
+      o.tags && created.has_squelch() && created.squelch().tags();
+  st.squelch_meter.restart();
 
   StreamReaderConfig rc;
   rc.endpoints = {connect_endpoint(created.endpoints(0), o.data, ctx.server)};
@@ -350,6 +359,11 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
     if (r.n > 0 && !first_data) {
       first_data = now;
     }
+    if (metered) {
+      st.squelch_meter.add(r.offset, r.n, r.tags);
+      st.progress->set_squelch(st.squelch_meter.open(),
+                               st.squelch_meter.samples());
+    }
     if (!recorder.add(r, ptrs, r.error.empty() ? r.n : 0)) {
       return end({Attempt::Outcome::DONE, {}, false, 0});
     }
@@ -377,6 +391,7 @@ int rx(Context &ctx, const RxOptions &o) {
     throw UsageError("--socket is push or pub");
   }
   st.compression = parse_compression(o.compress);
+  st.squelch = parse_squelch(o.squelch);
   RetryPolicy retry(parse_retry(o.retry), o.retry_delay, o.retry_max_delay);
   st.open = load_radio(o.radio);
   st.channels = radio_channels(st.open, o.radio);
@@ -470,6 +485,7 @@ void add_rx(CLI::App &app, Context &ctx) {
   cmd->add_option("--compress", o->compress,
                   "none, zstd or zstd:LEVEL: compress each data message")
       ->capture_default_str();
+  add_squelch_options(cmd, o->squelch);
   cmd->add_option("--stall-timeout,--timeout", o->timeout,
                   "Seconds without samples, while streaming, that count as a "
                   "failure")

@@ -86,7 +86,7 @@ v1::StreamCreate build_stream_create(const StreamOptions &o) {
   sc.set_lifetime(v1::PERSISTENT);
   if (!o.rtltcp.empty()) {
     if (!o.socket.empty() || !o.endpoints.empty() || o.connect || o.tags ||
-        !o.compress.empty()) {
+        !o.compress.empty() || !o.squelch.threshold.empty()) {
       throw UsageError("--rtltcp cannot be combined with ZeroMQ options");
     }
     auto *r = sc.mutable_rtltcp();
@@ -111,6 +111,9 @@ v1::StreamCreate build_stream_create(const StreamOptions &o) {
   z->set_items_per_message(o.items_per_message);
   if (!o.compress.empty()) {
     *z->mutable_compression() = parse_compression(o.compress);
+  }
+  if (const auto sq = parse_squelch(o.squelch)) {
+    *z->mutable_squelch() = *sq;
   }
   return sc;
 }
@@ -150,6 +153,7 @@ void add_stream(CLI::App &app, Context &ctx) {
   create->add_option("--compress", o->compress,
                      "none, zstd or zstd:LEVEL: each message as a zstd frame "
                      "(receive streams)");
+  add_squelch_options(create, o->squelch);
   create->add_option("--rtltcp", o->rtltcp,
                      "Serve rtl_tcp on host:port instead of ZeroMQ");
   create->add_flag("--allow-control", o->allow_control,

@@ -202,7 +202,8 @@ void Progress::draw(uint64_t samples, const std::string &fields) {
   const double wire_rate =
       first_ ? rate(wire_bytes_ - first_wire_, secs(*first_)) : 0;
   err_ << (drawn_ ? "\r" : "")
-       << line(samples, fields + wire_fields(wire_rate), secs(start_),
+       << line(samples, fields + wire_fields(wire_rate) + squelch_fields(),
+               secs(start_),
                first_ ? std::optional<double>(
                             rate(samples - first_samples_, secs(*first_)))
                       : std::nullopt)
@@ -262,6 +263,48 @@ std::string Progress::wire_fields(double wire_rate) const {
     out += text;
   }
   return out;
+}
+
+void Progress::set_squelch(uint64_t open, uint64_t samples) {
+  squelch_ = true;
+  squelch_open_ = open;
+  squelch_samples_ = samples;
+}
+
+std::string Progress::squelch_fields() const {
+  if (!squelch_) {
+    return "";
+  }
+  const double pct = squelch_samples_ > 0
+                         ? 100.0 * static_cast<double>(squelch_open_) /
+                               static_cast<double>(squelch_samples_)
+                         : 0.0;
+  char text[32];
+  std::snprintf(text, sizeof(text), ", open %.1f%%", pct);
+  return text;
+}
+
+void SquelchMeter::add(uint64_t offset, size_t n,
+                       const std::vector<wire::Tag> &tags) {
+  std::vector<std::pair<uint64_t, bool>> edges;
+  for (const auto &t : tags) {
+    const bool sob = t.key == wire::SQUELCH_SOB;
+    if ((sob || t.key == wire::SQUELCH_EOB) && t.offset >= offset &&
+        t.offset < offset + n) {
+      edges.emplace_back(t.offset, sob);
+    }
+  }
+  std::stable_sort(
+      edges.begin(), edges.end(),
+      [](const auto &a, const auto &b) { return a.first < b.first; });
+  uint64_t at = offset;
+  for (const auto &[where, sob] : edges) {
+    open_items_ += open_ ? where - at : 0;
+    at = where;
+    open_ = sob;
+  }
+  open_items_ += open_ ? offset + n - at : 0;
+  samples_ += n;
 }
 
 void Progress::finish(uint64_t samples, uint64_t errors, uint64_t dropped) {

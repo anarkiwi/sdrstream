@@ -93,6 +93,11 @@ public:
   // Those fields for a wire rate in bytes per second, e.g.
   // ", wire 1.20 Mbps, ratio 3.50"; empty before set_wire.
   std::string wire_fields(double wire_rate) const;
+  // Samples a squelch passed of those received; from the first call the
+  // line shows the open fraction.
+  void set_squelch(uint64_t open, uint64_t samples);
+  // That field, e.g. ", open 12.5%"; empty before set_squelch.
+  std::string squelch_fields() const;
   // elapsed: seconds since the start; rate: samples per second, or none
   // while waiting for the first sample.
   std::string line(uint64_t samples, uint64_t errors, uint64_t dropped,
@@ -118,9 +123,29 @@ private:
   uint64_t wire_bytes_ = 0;
   uint64_t message_bytes_ = 0;
   uint64_t first_wire_ = 0;
+  bool squelch_ = false;
+  uint64_t squelch_open_ = 0;
+  uint64_t squelch_samples_ = 0;
   bool drawn_ = false;
   std::string label_;
   void draw(uint64_t samples, const std::string &fields);
+};
+
+// How many received samples a squelch passed, from its tags: open from
+// each squelch_sob up to the next squelch_eob.
+class SquelchMeter {
+public:
+  // n samples from offset, with the tags within them (absolute offsets).
+  void add(uint64_t offset, size_t n, const std::vector<wire::Tag> &tags);
+  // A new stream starts closed.
+  void restart() { open_ = false; }
+  uint64_t open() const { return open_items_; }
+  uint64_t samples() const { return samples_; }
+
+private:
+  bool open_ = false;
+  uint64_t open_items_ = 0;
+  uint64_t samples_ = 0;
 };
 
 struct RecorderOptions {

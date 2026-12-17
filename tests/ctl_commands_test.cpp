@@ -300,6 +300,18 @@ TEST_F(CtlTest, PersistentStreams) {
            "tx", "--compress", "zstd"});
   EXPECT_EQ(r.status, 1) << r.err;
   EXPECT_NE(r.err.find("UNSUPPORTED"), std::string::npos) << r.err;
+  r = ctl({"-s", unix_, "stream", "create", "s5", "-r", "r", "--squelch=-30",
+           "--squelch-tau", "10u", "--squelch-ramp", "2"});
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.out.find("threshold_db: -30"), std::string::npos) << r.out;
+  EXPECT_NE(r.out.find("alpha: 0.09"), std::string::npos) << r.out;
+  r = ctl({"-s", unix_, "stream", "create", "s6", "-r", "r", "--squelch", "-30",
+           "--squelch-channel", "7"});
+  EXPECT_EQ(r.status, 1) << r.err;
+  EXPECT_NE(r.err.find("INVALID_ARGUMENT"), std::string::npos) << r.err;
+  r = ctl({"-s", unix_, "stream", "create", "s7", "-r", "r", "--squelch-ramp",
+           "2"});
+  EXPECT_EQ(r.status, 2) << r.err;
 }
 
 TEST_F(CtlTest, SequencesAndPending) {
@@ -485,6 +497,40 @@ TEST_F(CtlTest, RxCompressedMatchesTheSimulator) {
   r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--compress",
            "brotli", "-o", "-"});
   EXPECT_EQ(r.status, 2) << r.err;
+}
+
+TEST_F(CtlTest, RxSquelchedAndCompressed) {
+  const auto args = {"--setting", "signal=adsb", "--setting",
+                     "adsb_interval_us=2000"};
+  std::vector<std::string> base{
+      "rx",     "-s", unix_,      "--driver-args", sim_args(),
+      "--rate", "1M", "--format", "cs16",          "--nsamples",
+      "200000", "-o", "-"};
+  base.insert(base.end(), args.begin(), args.end());
+  auto plain = base;
+  plain.insert(plain.end(), {"--compress", "zstd"});
+  auto r = ctl(plain);
+  ASSERT_EQ(r.status, 0) << r.err;
+  const auto plain_out = r.out;
+  EXPECT_EQ(r.err.find(", open "), std::string::npos) << r.err;
+  auto squelched = base;
+  squelched.insert(squelched.end(),
+                   {"--compress", "zstd", "--squelch", "-20", "--squelch-alpha",
+                    "0.2", "--squelch-hold", "10u"});
+  r = ctl(squelched);
+  ASSERT_EQ(r.status, 0) << r.err;
+  ASSERT_EQ(r.out.size(), plain_out.size());
+  const auto *s = reinterpret_cast<const int16_t *>(r.out.data());
+  size_t closed = 0;
+  for (size_t i = 0; i < r.out.size() / 4; ++i) {
+    closed += s[2 * i] == 0 && s[2 * i + 1] == 0;
+  }
+  EXPECT_GT(closed, 150000u);
+  EXPECT_LT(closed, 199000u);
+  const auto open = r.err.rfind(", open ");
+  ASSERT_NE(open, std::string::npos) << r.err;
+  const double pct = std::stod(r.err.substr(open + 7));
+  EXPECT_NEAR(pct, 100.0 * (200000.0 - closed) / 200000.0, 1.0) << r.err;
 }
 
 TEST_F(CtlTest, RxTimedStart) {
