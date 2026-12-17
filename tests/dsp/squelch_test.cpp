@@ -388,6 +388,104 @@ TEST(Squelch, ResetAndOpen) {
   EXPECT_EQ(first[10], in[10]);
 }
 
+TEST(Squelch, SetAlphaKeepsState) {
+  constexpr size_t items = 40;
+  std::vector<cf> burst(items, cf(0));
+  for (size_t i = 10; i < 20; ++i) {
+    burst[i] = cf(1.0f, 0.0f);
+  }
+  const SquelchConfig instant{.threshold_db = -10.0, .alpha = 1.0};
+
+  // Silence leaves the filtered power at zero whatever alpha is, so a slow
+  // squelch switched to alpha 1 behaves as one made with it.
+  std::vector<cf> silence(items, cf(0));
+  PowerSquelch slow({.threshold_db = -10.0, .alpha = 1e-4});
+  run_split(slow, v1::CF32, std::vector<std::vector<cf> *>{&silence}, items,
+            {items});
+  slow.set_alpha(1.0);
+  EXPECT_EQ(slow.config().alpha, 1.0);
+  auto a = burst, b = burst;
+  PowerSquelch fresh(instant);
+  const auto ea = run_split(slow, v1::CF32, std::vector<std::vector<cf> *>{&a},
+                            items, {items});
+  const auto eb = run_split(fresh, v1::CF32, std::vector<std::vector<cf> *>{&b},
+                            items, {items});
+  EXPECT_EQ(ea, eb);
+  EXPECT_EQ(ea, (std::vector<Edge>{{11, Edge::SOB}, {20, Edge::EOB}}));
+  EXPECT_EQ(a, b);
+
+  // Opened at alpha 1, then slowed: the filtered power decays over many
+  // items, so it stays open through silence.
+  std::vector<cf> loud(items, cf(1.0f, 0.0f));
+  PowerSquelch held(instant);
+  run_split(held, v1::CF32, std::vector<std::vector<cf> *>{&loud}, items,
+            {items});
+  held.set_alpha(0.01);
+  std::vector<cf> quiet(items, cf(0.001f, 0.0f));
+  const auto eh = run_split(
+      held, v1::CF32, std::vector<std::vector<cf> *>{&quiet}, items, {items});
+  EXPECT_TRUE(eh.empty());
+  EXPECT_TRUE(held.open());
+  EXPECT_EQ(quiet.back(), cf(0.001f, 0.0f));
+  EXPECT_THROW(held.set_alpha(0.0), std::invalid_argument);
+  EXPECT_EQ(held.config().alpha, 0.01);
+}
+
+TEST(Squelch, SetHoldAppliesToLaterItems) {
+  constexpr size_t items = 30;
+  std::vector<cf> in(items, cf(0));
+  in[5] = cf(1.0f, 0.0f);
+  in[20] = cf(1.0f, 0.0f);
+  PowerSquelch squelch({.threshold_db = -10.0, .alpha = 1.0});
+  auto data = in;
+  std::vector<Edge> edges;
+  std::vector<void *> ptrs{data.data()};
+  squelch.process(v1::CF32, ptrs, 15, std::nullopt, edges);
+  squelch.set_hold(3);
+  EXPECT_EQ(squelch.config().hold, 3u);
+  std::vector<Edge> later;
+  std::vector<void *> rest{data.data() + 15};
+  squelch.process(v1::CF32, rest, items - 15, std::nullopt, later);
+  EXPECT_EQ(edges, (std::vector<Edge>{{6, Edge::SOB}, {6, Edge::EOB}}));
+  EXPECT_EQ(later, (std::vector<Edge>{{6, Edge::SOB}, {9, Edge::EOB}}));
+  EXPECT_EQ(data[20], in[20]);
+}
+
+TEST(Squelch, CountsOpensAndPassedItems) {
+  constexpr size_t items = 100;
+  std::vector<cf> in(items, cf(0));
+  size_t loud = 0;
+  for (size_t i = 0; i < items; ++i) {
+    if (i % 25 < 7) {
+      in[i] = cf(0.0f, 0.8f);
+      ++loud;
+    }
+  }
+  PowerSquelch squelch({.threshold_db = -10.0, .alpha = 1.0});
+  auto data = in;
+  run_split(squelch, v1::CF32, std::vector<std::vector<cf> *>{&data}, items,
+            {13});
+  EXPECT_EQ(squelch.opens(), 4u);
+  EXPECT_EQ(squelch.passed(), loud);
+  squelch.reset();
+  EXPECT_EQ(squelch.opens(), 4u);
+
+  // With a ramp, the attack's first item has gain zero and the decay's
+  // items pass scaled: a constant second channel shows which pass.
+  PowerSquelch ramped({.threshold_db = -10.0, .alpha = 1.0, .ramp = 2});
+  data = in;
+  std::vector<cf> constant(items, cf(0.5f, 0.5f));
+  run_split(ramped, v1::CF32, std::vector<std::vector<cf> *>{&data, &constant},
+            items, {items}, 0);
+  size_t nonzero = 0;
+  for (const auto &v : constant) {
+    nonzero += v != cf(0);
+  }
+  EXPECT_GT(nonzero, loud);
+  EXPECT_EQ(ramped.opens(), 4u);
+  EXPECT_EQ(ramped.passed(), nonzero);
+}
+
 TEST(Squelch, InvalidConfigThrows) {
   const auto bad = [](SquelchConfig c) {
     EXPECT_THROW(PowerSquelch{c}, std::invalid_argument);

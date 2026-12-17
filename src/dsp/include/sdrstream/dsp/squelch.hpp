@@ -62,11 +62,21 @@ public:
                size_t n, std::optional<size_t> trigger_channel,
                std::vector<Edge> &edges);
 
-  // Back to the initial state: muted, filtered power zero.
+  // Back to the initial state: muted, filtered power zero. The counts are
+  // kept.
   void reset();
+  // Change the filter gain or hold for the items that follow, keeping the
+  // state, as GNU Radio's set_alpha does. Throws std::invalid_argument for
+  // alpha outside (0, 1]; the config is unchanged.
+  void set_alpha(double alpha);
+  void set_hold(unsigned hold);
   // Open or opening (GNU Radio's unmuted()).
   bool open() const;
   const SquelchConfig &config() const { return config_; }
+  // Items output with a non-zero gain, and times the squelch began to open,
+  // since construction.
+  uint64_t passed() const { return passed_; }
+  uint64_t opens() const { return opens_; }
 
 private:
   enum class State { MUTED, ATTACK, UNMUTED, DECAY };
@@ -88,6 +98,8 @@ private:
   unsigned held_ = 0;
   float envelope_ = 0.0f;
   bool tag_next_unmuted_ = true;
+  uint64_t passed_ = 0;
+  uint64_t opens_ = 0;
 
   struct VolkFree {
     void operator()(void *p) const;

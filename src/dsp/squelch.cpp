@@ -71,13 +71,21 @@ double alpha_from_tau(double tau_seconds, double rate) {
   return 1.0 - std::exp(-1.0 / (tau_seconds * rate));
 }
 
+namespace {
+
+void check_alpha(double alpha) {
+  if (!(alpha > 0.0 && alpha <= 1.0)) {
+    throw std::invalid_argument("squelch alpha must be in (0, 1]");
+  }
+}
+
+} // namespace
+
 PowerSquelch::PowerSquelch(const SquelchConfig &config) : config_(config) {
   if (!std::isfinite(config.threshold_db)) {
     throw std::invalid_argument("squelch threshold must be finite");
   }
-  if (!(config.alpha > 0.0 && config.alpha <= 1.0)) {
-    throw std::invalid_argument("squelch alpha must be in (0, 1]");
-  }
+  check_alpha(config.alpha);
   if (config.ramp > MAX_RAMP) {
     throw std::invalid_argument("squelch ramp too long");
   }
@@ -106,6 +114,14 @@ void PowerSquelch::reset() {
   envelope_ = config_.ramp ? 0.0f : 1.0f;
   tag_next_unmuted_ = true;
 }
+
+void PowerSquelch::set_alpha(double alpha) {
+  check_alpha(alpha);
+  config_.alpha = alpha;
+  one_minus_alpha_ = 1.0 - alpha;
+}
+
+void PowerSquelch::set_hold(unsigned hold) { config_.hold = hold; }
 
 bool PowerSquelch::open() const {
   return state_ == State::UNMUTED || state_ == State::ATTACK;
@@ -168,6 +184,7 @@ void PowerSquelch::run(size_t offset, size_t n, std::vector<Edge> &edges) {
     switch (state_) {
     case State::MUTED:
       if (!mute) {
+        ++opens_;
         state_ = ramp ? State::ATTACK : State::UNMUTED;
         if (state_ == State::UNMUTED) {
           tag_next_unmuted_ = true;
@@ -208,6 +225,7 @@ void PowerSquelch::run(size_t offset, size_t n, std::vector<Edge> &edges) {
       break;
     }
     gain_[i] = state_ == State::MUTED ? 0.0f : envelope_;
+    passed_ += gain_[i] != 0.0f;
   }
 }
 
