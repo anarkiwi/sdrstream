@@ -94,11 +94,14 @@ def finish_tool(proc, timeout=30):
     return [json.loads(line) for line in out.splitlines()], err
 
 
-def run_until(tb, done, timeout=20.0):
-    """Run a flowgraph until done() or the timeout."""
+def run_until(tb, done, timeout=20.0, started=None):
+    """Run a flowgraph until done() or the timeout, calling started() once
+    it is running."""
     tb.start()
     deadline = time.monotonic() + timeout
     try:
+        if started:
+            started()
         while not done() and time.monotonic() < deadline:
             time.sleep(0.02)
     finally:

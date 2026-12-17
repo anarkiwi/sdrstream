@@ -1,5 +1,6 @@
 """dump1090 decoding the sdrstream_sim radio's ADS-B signal, piped from
-sdrstreamctl rx over the Unix socket and ipc://, and over TCP."""
+sdrstreamctl rx over the Unix socket and ipc://, and over TCP, plain or
+squelched and compressed."""
 
 import json
 import os
@@ -147,6 +148,14 @@ def test_tcp_with_data_endpoint(server, tmp_path):
     _, tcp = server
     data = f"tcp://127.0.0.1:{free_port()}"
     check(*run_pipeline(tcp, ["--data", data], tmp_path))
+
+
+def test_squelched_and_compressed(server, tmp_path):
+    """The squelch envelope the design suggests for ADS-B passes whole
+    frames: dump1090 decodes a squelched, compressed stream."""
+    unix, _ = server
+    extra = ["--squelch=-25", "--squelch-tau", "1u", "--squelch-hold", "5u"]
+    check(*run_pipeline(unix, extra + ["--compress", "zstd"], tmp_path))
 
 
 def messages(json_dir):
