@@ -1,6 +1,7 @@
 """dump1090 decoding the sdrstream_sim radio's ADS-B signal, piped from
 sdrstreamctl rx over the Unix socket and ipc://, and over TCP, plain or
-squelched and compressed."""
+squelched and compressed, and from recordings with and without the
+automatic squelch."""
 
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 SDRSTREAMD = os.environ.get("SDRSTREAMD") or shutil.which("sdrstreamd")
@@ -156,6 +158,61 @@ def test_squelched_and_compressed(server, tmp_path):
     unix, _ = server
     extra = ["--squelch=-25", "--squelch-tau", "1u", "--squelch-hold", "5u"]
     check(*run_pipeline(unix, extra + ["--compress", "zstd"], tmp_path))
+
+
+RECORD_RATE = 2400000
+RECORD_SAMPLES = 4 * RECORD_RATE
+# Items of the squelch's noise floor window (0.5 s), passed whole.
+WARM_UP = RECORD_RATE // 2
+
+
+def record(server, extra, path):
+    """RECORD_SAMPLES of CU8 from sdrstreamctl rx to path; its stderr."""
+    proc = subprocess.run(
+        [SDRSTREAMCTL, "rx", "-s", server, "-c", str(CONFIG), "--format", "cu8"]
+        + ["--nsamples", str(RECORD_SAMPLES), "-o", str(path), "--raw", *extra],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    assert path.stat().st_size == 2 * RECORD_SAMPLES
+    return proc.stderr
+
+
+def raw_messages(path):
+    """The messages dump1090 decodes from a CU8 recording, in order.
+    dump1090-fa exits with status 1 at the end of an --ifile."""
+    proc = subprocess.run(
+        [DUMP1090, "--ifile", str(path), "--iformat", "UC8", "--raw"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return [line for line in proc.stdout.split() if line.startswith("*")]
+
+
+def test_auto_squelch_decodes_every_frame(server, tmp_path):
+    """--squelch-auto passes every frame whole: dump1090 decodes the same
+    messages as from an unsquelched recording of as many samples, while
+    after the floor is learnt the squelch is open for a small fraction."""
+    unix, _ = server
+    plain = tmp_path / "plain.cu8"
+    squelched = tmp_path / "squelched.cu8"
+    record(unix, [], plain)
+    err = record(unix, ["--compress", "zstd", "--squelch-auto"], squelched)
+    want = raw_messages(plain)
+    got = raw_messages(squelched)
+    # Each recording starts at its own point in the frame sequence, so
+    # they can differ by the frame cut at either end.
+    assert len(want) >= RECORD_SAMPLES / RECORD_RATE / 0.05 - 1, want
+    assert set(got) == set(want)
+    assert abs(len(got) - len(want)) <= 1, (len(got), len(want))
+    data = np.fromfile(squelched, dtype=np.uint8).reshape(-1, 2)[WARM_UP:]
+    open_fraction = np.count_nonzero(np.any(data != 127, axis=1)) / len(data)
+    assert open_fraction < 0.01, open_fraction
+    assert ", open " in err, err
 
 
 def messages(json_dir):
