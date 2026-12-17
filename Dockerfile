@@ -31,6 +31,7 @@ RUN apk add --no-cache \
     grpc-dev \
     grpc-plugins \
     gtest-dev \
+    libvolk-dev \
     librtlsdr-dev \
     libusb-dev \
     nlohmann-json \
@@ -40,7 +41,8 @@ RUN apk add --no-cache \
     soapy-sdr-dev \
     spdlog-dev \
     yaml-cpp-dev \
-    zeromq-dev
+    zeromq-dev \
+    zstd-dev
 COPY --from=uhd /out/ /
 
 FROM deps AS soapy-modules
