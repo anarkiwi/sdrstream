@@ -1,3 +1,4 @@
+#include "options.hpp"
 #include "rx_util.hpp"
 #include "sdrstream/dsp/squelch.hpp"
 #include "sdrstreamd/core.hpp"
@@ -11,6 +12,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <random>
 #include <set>
 
 using namespace sdrstream::test;
@@ -922,6 +924,67 @@ TEST_F(RxTest, SquelchAheadFollowsTheRate) {
   EXPECT_EQ(got, want);
   EXPECT_GT(want.size(), 20u);
   expect_contiguous(b);
+}
+
+TEST(SquelchConfig, SecondsAsItemsAtTheRate) {
+  v1::Squelch sq;
+  sdrstream::yaml_text_to_message(
+      "{reference: NOISE_FLOOR, threshold_db: 9, tau: 1e-6, hold: 8e-6, "
+      "pre: 1e-9, min_open: 1.25e-4}",
+      sq);
+  auto c = sdrstreamd::squelch_config(sq, 2.4e6);
+  EXPECT_EQ(c.threshold_db, 9.0);
+  EXPECT_DOUBLE_EQ(c.alpha, sdrstream::dsp::alpha_from_tau(1e-6, 2.4e6));
+  EXPECT_EQ(c.hold, 19u);
+  EXPECT_EQ(c.pre, 1u);
+  EXPECT_EQ(c.min_open, 300u);
+  EXPECT_EQ(c.reference, sdrstream::dsp::Reference::NOISE_FLOOR);
+  EXPECT_EQ(c.noise_block, 120u);
+  EXPECT_EQ(c.noise_blocks, 10000u);
+  // At low rates a block is at least 16 items; the window still covers
+  // noise_window.
+  sq.set_noise_window(2.0);
+  c = sdrstreamd::squelch_config(sq, 48e3);
+  EXPECT_EQ(c.noise_block, 16u);
+  EXPECT_EQ(c.noise_blocks, 6000u);
+  sq.set_pre(0);
+  sq.set_alpha(0.25);
+  c = sdrstreamd::squelch_config(sq, 1e6);
+  EXPECT_EQ(c.pre, 0u);
+  EXPECT_EQ(c.alpha, 0.25);
+}
+
+// The adsb preset at 2.4 Msps rarely opens on complex Gaussian noise once
+// the floor is known, and a threshold a little lower opens far more.
+TEST(SquelchPreset, AdsbRarelyOpensOnNoise) {
+  constexpr double kAdsbRate = 2.4e6;
+  const auto preset = sdrstream::ctl::squelch_preset("adsb");
+  const auto open_fraction = [&](double threshold_db) {
+    auto sq = sdrstreamd::resolve_squelch(preset, {0}, kAdsbRate);
+    sq.set_threshold_db(threshold_db);
+    sq.set_alpha(0);
+    const auto c = sdrstreamd::squelch_config(sq, kAdsbRate);
+    sdrstream::dsp::PowerSquelch squelch(c);
+    const size_t warm = size_t{c.noise_block} * c.noise_blocks;
+    const size_t items = warm + static_cast<size_t>(kAdsbRate);
+    std::mt19937 rng(1090);
+    std::normal_distribution<float> noise(0.0f, 0.01f);
+    std::vector<cf> chunk(1u << 16);
+    std::vector<sdrstream::dsp::Edge> edges;
+    std::vector<void *> ptrs{chunk.data()};
+    for (size_t done = 0; done < items; done += chunk.size()) {
+      for (auto &v : chunk) {
+        v = cf(noise(rng), noise(rng));
+      }
+      squelch.analyse(v1::CF32, ptrs, chunk.size(), std::nullopt);
+      squelch.gate(v1::CF32, ptrs, squelch.ready(), edges);
+    }
+    EXPECT_NEAR(*squelch.noise_floor_db(), 10 * std::log10(2e-4), 0.2);
+    return static_cast<double>(squelch.passed() - warm) /
+           static_cast<double>(items - warm);
+  };
+  EXPECT_LT(open_fraction(preset.threshold_db()), 0.005);
+  EXPECT_GT(open_fraction(preset.threshold_db() - 2), 0.02);
 }
 
 TEST_F(RxTest, InvalidSquelchIsRejected) {

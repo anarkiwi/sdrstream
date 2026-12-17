@@ -43,6 +43,14 @@ void check_squelch(const v1::Squelch &squelch,
 v1::Squelch resolve_squelch(const v1::Squelch &squelch,
                             const std::vector<uint32_t> &channels, double rate);
 
+// The library configuration of a checked squelch at rate (the reference
+// channel's, positive for tau, NOISE_FLOOR, pre and min_open): alpha from
+// tau when alpha is 0, seconds as items (a positive time at least one),
+// and the noise floor estimate in blocks of about 50 us (at least 16
+// items) covering noise_window (default 0.5 s).
+sdrstream::dsp::SquelchConfig squelch_config(const v1::Squelch &squelch,
+                                             double rate);
+
 // A receive data stream: the chunks of one radio's reader for a subset of
 // its channels, converted to the wire format and sent over ZeroMQ PUB or
 // PUSH, one endpoint per channel (SEPARATE) or one for all (INTERLEAVED).

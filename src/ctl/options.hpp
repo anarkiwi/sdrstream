@@ -76,21 +76,34 @@ std::vector<uint32_t> radio_channels(const v1::RadioOpen &open,
 
 // The squelch flags of rx and stream create.
 struct SquelchOptions {
-  std::string threshold; // dBFS; empty: no squelch
+  std::string threshold; // dBFS, or dB above the floor; empty: as preset
+  std::string preset;    // --squelch-auto; empty: none
   std::string alpha;
   std::string tau; // seconds
   uint32_t ramp = 0;
   std::string hold; // seconds
   bool tags = true;
   std::string channel;
+  std::string reference;    // absolute or noise
+  std::string pre;          // seconds
+  std::string min_open;     // seconds
+  std::string noise_window; // seconds
 };
 
-// Adds --squelch, --squelch-alpha, --squelch-tau, --squelch-ramp,
-// --squelch-hold, --squelch-tags/--no-squelch-tags and --squelch-channel.
+// Adds --squelch, --squelch-auto [PRESET], --squelch-alpha, --squelch-tau,
+// --squelch-ramp, --squelch-hold, --squelch-tags/--no-squelch-tags,
+// --squelch-channel, --squelch-reference, --squelch-pre,
+// --squelch-min-open and --squelch-noise-window.
 void add_squelch_options(CLI::App *cmd, SquelchOptions &o);
 
-// The squelch the flags ask for, or none without --squelch. Alpha is GNU
-// Radio's default unless --squelch-alpha or --squelch-tau gives it.
+// A named squelch preset: "adsb", a noise floor referenced squelch that
+// passes whole Mode S frames. Throws UsageError for another name.
+v1::Squelch squelch_preset(const std::string &name);
+
+// The squelch the flags ask for, or none without --squelch or
+// --squelch-auto: the preset, if any, with each flag given overriding it.
+// Alpha is GNU Radio's default unless --squelch-alpha, --squelch-tau or
+// the preset gives it.
 std::optional<v1::Squelch> parse_squelch(const SquelchOptions &o);
 
 // stream create's flags.

@@ -151,6 +151,28 @@ v1::Squelch resolve_squelch(const v1::Squelch &squelch,
   return out;
 }
 
+dsp::SquelchConfig squelch_config(const v1::Squelch &squelch, double rate) {
+  dsp::SquelchConfig c{.threshold_db = squelch.threshold_db(),
+                       .alpha = squelch.alpha(),
+                       .ramp = squelch.ramp()};
+  if (rate > 0) {
+    if (squelch.alpha() == 0.0) {
+      c.alpha = dsp::alpha_from_tau(squelch.tau(), rate);
+    }
+    c.hold = hold_items(squelch.hold(), rate);
+    c.pre = some_items(squelch.pre(), rate);
+    c.min_open = some_items(squelch.min_open(), rate);
+  }
+  if (squelch.reference() == v1::Squelch::NOISE_FLOOR) {
+    c.reference = dsp::Reference::NOISE_FLOOR;
+    std::tie(c.noise_block, c.noise_blocks) =
+        noise_window(squelch.noise_window() > 0 ? squelch.noise_window()
+                                                : kDefaultNoiseWindow,
+                     rate);
+  }
+  return c;
+}
+
 RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
                    v1::SampleFormat host_format, uint64_t base_offset,
                    const std::optional<SocketAccess> &ipc_access, double rate)
@@ -177,20 +199,7 @@ RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
           channels_.begin());
     }
     squelch_rate_ = rate;
-    const auto &r = *squelch_cfg_;
-    dsp::SquelchConfig c{
-        .threshold_db = r.threshold_db(), .alpha = r.alpha(), .ramp = r.ramp()};
-    if (rate > 0) {
-      c.hold = hold_items(r.hold(), rate);
-      c.pre = some_items(r.pre(), rate);
-      c.min_open = some_items(r.min_open(), rate);
-    }
-    if (r.reference() == v1::Squelch::NOISE_FLOOR) {
-      c.reference = dsp::Reference::NOISE_FLOOR;
-      std::tie(c.noise_block, c.noise_blocks) =
-          noise_window(r.noise_window(), rate);
-    }
-    squelch_ = std::make_unique<dsp::PowerSquelch>(c);
+    squelch_ = std::make_unique<dsp::PowerSquelch>(squelch_config(sq, rate));
   }
   int type = ZMQ_PUB;
   switch (z.socket()) {
@@ -384,16 +393,13 @@ void RxStream::set_squelch_rate(double rate) {
     return;
   }
   squelch_rate_ = rate;
-  const auto &sq = *squelch_cfg_;
-  if (cfg_.zmq().squelch().alpha() == 0.0) {
-    squelch_->set_alpha(dsp::alpha_from_tau(sq.tau(), rate));
-  }
-  squelch_->set_hold(hold_items(sq.hold(), rate));
-  squelch_->set_pre(some_items(sq.pre(), rate));
-  squelch_->set_min_open(some_items(sq.min_open(), rate));
-  if (sq.reference() == v1::Squelch::NOISE_FLOOR) {
-    const auto [block, blocks] = noise_window(sq.noise_window(), rate);
-    squelch_->set_noise_window(block, blocks);
+  const auto c = squelch_config(cfg_.zmq().squelch(), rate);
+  squelch_->set_alpha(c.alpha);
+  squelch_->set_hold(c.hold);
+  squelch_->set_pre(c.pre);
+  squelch_->set_min_open(c.min_open);
+  if (c.reference == dsp::Reference::NOISE_FLOOR) {
+    squelch_->set_noise_window(c.noise_block, c.noise_blocks);
   }
 }
 
