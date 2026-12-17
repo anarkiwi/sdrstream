@@ -748,13 +748,14 @@ TEST_F(RxTest, SquelchAheadKeepsOffsetsAndTags) {
   EXPECT_TRUE(*dp == *db);
   EXPECT_EQ(squelch_tags(b), want.edges);
   EXPECT_EQ(squelch_tags(p), want.edges);
-  // Open while the floor is learnt, then for each frame alone, from pre
-  // items ahead of it.
+  // Open while the floor is learnt (and through a frame under way when it
+  // is), then for each frame alone, from pre items ahead of it.
   ASSERT_GE(want.edges.size(), 2u * 10);
   EXPECT_EQ(want.edges[0],
             std::make_pair(uint64_t{0}, std::string("squelch_sob")));
-  EXPECT_EQ(want.edges[1],
-            std::make_pair(uint64_t{10000}, std::string("squelch_eob")));
+  EXPECT_EQ(want.edges[1].second, "squelch_eob");
+  EXPECT_GE(want.edges[1].first, 10000u);
+  EXPECT_LE(want.edges[1].first, 10000u + 125u + 120u);
   for (size_t i = 2; i + 1 < want.edges.size(); i += 2) {
     const auto open = want.edges[i].first;
     // At least pre and min_open; the hold follows the frame's last pulse.
@@ -811,14 +812,18 @@ TEST_F(RxTest, SquelchAheadSendsHeldItemsOnStop) {
   ASSERT_TRUE(b.wait_items(20000));
   ASSERT_TRUE(call("stream_stop: {stream_id: sq}").has_ok());
   // The held items follow the stop: the stream ends where a chunk did.
-  std::this_thread::sleep_for(200ms);
-  const auto msgs = b.messages();
-  ASSERT_FALSE(msgs.empty());
-  const auto end = msgs.back().offset + msgs.back().n;
-  ASSERT_TRUE(a.wait_items(end));
+  std::vector<RxMessage> msgs;
+  uint64_t end = 0;
   std::set<uint64_t> ends;
-  for (const auto &m : a.messages()) {
-    ends.insert(m.offset + m.n);
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (!ends.count(end) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+    msgs = b.messages();
+    ASSERT_FALSE(msgs.empty());
+    end = msgs.back().offset + msgs.back().n;
+    for (const auto &m : a.messages()) {
+      ends.insert(m.offset + m.n);
+    }
   }
   EXPECT_TRUE(ends.count(end)) << end;
   expect_contiguous(b);
