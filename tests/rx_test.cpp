@@ -496,12 +496,31 @@ TEST_F(RxTest, SquelchGatesEveryChannelBeforeCompression) {
   }
   // Channel 1 lags channel 0 by a sample, so its squelch does too; the
   // loudest of them opens with channel 0 and closes with channel 1.
-  const auto t0 = squelch_tags(*rx["sq0"]);
-  const auto t1 = squelch_tags(*rx["sq1"]);
-  const auto tm = squelch_tags(*rx["max"]);
+  // Frames repeat every kFrameItems; the first and last may be cut by the
+  // burst's edges, and the streams' edges of a frame differ by a sample,
+  // so only frames between two points midway between frames are compared.
+  constexpr uint64_t kFrameItems = 2000;
+  const auto all0 = squelch_tags(*rx["sq0"]);
+  const auto first_frame =
+      std::find_if(all0.begin(), all0.end(), [&](const auto &t) {
+        return t.second == "squelch_sob" && t.first >= kFrameItems / 2;
+      });
+  ASSERT_NE(first_frame, all0.end());
+  const uint64_t lo = first_frame->first - kFrameItems / 2;
+  const uint64_t hi =
+      lo + (kItems - kFrameItems - lo) / kFrameItems * kFrameItems;
+  const auto whole = [&](RxCollector &c) {
+    auto tags = squelch_tags(c);
+    std::erase_if(tags,
+                  [&](const auto &t) { return t.first < lo || t.first >= hi; });
+    return tags;
+  };
+  const auto t0 = whole(*rx["sq0"]);
+  const auto t1 = whole(*rx["sq1"]);
+  const auto tm = whole(*rx["max"]);
   ASSERT_EQ(t0.size(), t1.size());
   ASSERT_EQ(t0.size(), tm.size());
-  ASSERT_GE(t0.size(), 2u * 18);
+  ASSERT_GE(t0.size(), 2u * 16);
   for (size_t i = 0; i < t0.size(); ++i) {
     EXPECT_EQ(t1[i].first, t0[i].first + 1) << i;
     EXPECT_EQ(t1[i].second, t0[i].second) << i;
@@ -532,8 +551,9 @@ TEST_F(RxTest, SquelchGatesEveryChannelBeforeCompression) {
     EXPECT_EQ(st.bytes(), stats["plain"].bytes()) << id;
     // Mostly closed, the stream compresses to a fraction of the plain one.
     EXPECT_LT(st.wire_bytes() * 4, stats["plain"].wire_bytes()) << id;
+    const auto all = squelch_tags(*rx[id]);
     const auto sobs = static_cast<uint64_t>(
-        std::count_if(t0.begin(), t0.end(),
+        std::count_if(all.begin(), all.end(),
                       [](const auto &t) { return t.second == "squelch_sob"; }));
     EXPECT_GE(st.squelch_opens(), sobs) << id;
     EXPECT_LE(st.squelch_opens(), sobs + 1) << id;
@@ -789,7 +809,12 @@ TEST_F(RxTest, SquelchAheadKeepsOffsetsAndTags) {
   ASSERT_TRUE(stats->has_squelch_noise_floor_db());
   EXPECT_LT(stats->squelch_noise_floor_db(), -35.0);
   EXPECT_GT(stats->squelch_noise_floor_db(), -50.0);
-  EXPECT_EQ(stats->squelch_opens(), want.edges.size() / 2);
+  // A frame under way at the burst's end has a squelch_sob without its
+  // squelch_eob.
+  EXPECT_EQ(stats->squelch_opens(),
+            static_cast<uint64_t>(std::count_if(
+                want.edges.begin(), want.edges.end(),
+                [](const auto &e) { return e.second == "squelch_sob"; })));
   const auto status = core_->status();
   for (const auto &st : status.streams()) {
     if (st.stream_id() == "plain") {
