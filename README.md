@@ -40,6 +40,10 @@ docker run -d --name sdrstream --device /dev/bus/usb \
     -p 50051:50051 -p 5600:5600 sdrstream
 ```
 
+For an RTL-SDR that may be unplugged or powered down and come back, replace
+`--device /dev/bus/usb` with `-v /dev/bus/usb:/dev/bus/usb
+--device-cgroup-rule 'c 189:* rmw'` ([RTL-SDR notes](docs/design.md#rtl-sdr)).
+
 It listens for gRPC on `0.0.0.0:50051` and `unix:///run/sdrstream/sdrstream.sock`.
 The socket is mode `0660`, owned by the container's root; for other host
 users add `--unix-mode 0666`, or `--unix-group GID` for a group they are

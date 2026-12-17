@@ -20,9 +20,11 @@ import pytest
 import yaml
 
 ARGS = os.environ.get("SDRSTREAM_HW_ARGS", "")
+# Device args naming a Soapy driver are for the Soapy backend only.
+DEFAULT_BACKENDS = "soapy" if "driver=" in ARGS else "uhd,soapy"
 BACKENDS = [
     b.strip().lower()
-    for b in os.environ.get("SDRSTREAM_HW_BACKENDS", "uhd,soapy").split(",")
+    for b in os.environ.get("SDRSTREAM_HW_BACKENDS", DEFAULT_BACKENDS).split(",")
     if b.strip()
 ]
 SOAPY_ARGS = os.environ.get("SDRSTREAM_HW_SOAPY_ARGS") or (
@@ -38,6 +40,11 @@ DUMP1090 = os.environ.get("DUMP1090") or shutil.which("dump1090")
 
 RATE = float(os.environ.get("SDRSTREAM_HW_RATE", "2e6"))
 TIMEOUT = 120
+# The tunable range sdrstreamd reports for an RTL-SDR Blog V4.
+V4_RANGE = (500e3, 1766e6)
+V4_HF = 7.1e6
+# rtl_tcp's tuner type for the R828D, and the R82xx gain table's size.
+V4_TUNER, R82XX_GAINS = 6, 29
 # A timed burst's first rx_time may trail the requested time by the radio's
 # receive DSP latency: up to this many samples and microseconds.
 START_LATENCY = (64, 5)
@@ -177,6 +184,40 @@ def fixture_backend(request):
     return request.param
 
 
+DEVICE_INFO = {}
+
+
+@pytest.fixture(name="info")
+def fixture_info(backend):
+    """The backend's RadioInfoReply for the device, from a radio opened and
+    closed once per backend."""
+    if backend not in DEVICE_INFO:
+        radio_id = f"hw-{backend}-info-{os.getpid()}"
+        call([radio_open(backend, radio_id)])
+        try:
+            DEVICE_INFO[backend] = radio_info(radio_id)
+        finally:
+            ctl("radio", "close", "-r", radio_id, check=False)
+        log(f"{backend}: {DEVICE_INFO[backend].get('hardware_key')}")
+    return DEVICE_INFO[backend]
+
+
+def require(info, *capabilities):
+    """Skip unless the device has the capabilities."""
+    caps = info.get("capabilities", {})
+    missing = [c for c in capabilities if not caps.get(c)]
+    if missing:
+        pytest.skip(f"no {', '.join(missing)}")
+
+
+@pytest.fixture(name="v4")
+def fixture_v4(info):
+    """Skip unless the device identifies as an RTL-SDR Blog V4."""
+    if info.get("hardware_info", {}).get("model") != "RTL-SDR Blog V4":
+        pytest.skip("not an RTL-SDR Blog V4")
+    return info
+
+
 @pytest.fixture(name="radio_id")
 def fixture_radio_id(backend, request):
     """A radio id for the test, closed afterwards."""
@@ -197,8 +238,8 @@ def test_enumerate(backend):
 
 
 def test_rx_sigmf(backend, tmp_path):
-    """One second at 2 Msps to SigMF, with no errors or drops and a
-    non-zero signal."""
+    """A short capture to SigMF has no errors or drops and a non-zero
+    signal."""
     base = tmp_path / "capture"
     proc = run_rx(
         backend,
@@ -218,8 +259,9 @@ def test_rx_sigmf(backend, tmp_path):
     assert np.count_nonzero(samples) > len(samples) // 2
 
 
-def test_rx_start_at(backend, tmp_path):
+def test_rx_start_at(backend, info, tmp_path):
     """A device-timed start one second ahead."""
+    require(info, "timed_streams")
     base = tmp_path / "timed"
     before = time.time()
     proc = run_rx(
@@ -354,16 +396,14 @@ def check_chain(backend, bursts, sizes, start_ns, rate):
     assert second >= follows_ns - 0.5e9 / rate
 
 
-def test_chained_bursts(backend, radio_id):
+def test_chained_bursts(backend, info, radio_id):
     """A timed NUM_SAMPS_AND_MORE chained to a NUM_SAMPS_AND_DONE arrives as
     one contiguous burst at the requested time, a device barrier after them
     returns before that time, and an untimed burst queued meanwhile follows."""
+    require(info, "chained_bursts", "timed_streams", "device_barrier")
     assert ZMQTOOL, "sdrstream-zmqtool not found"
     port = free_port()
     rate = open_zmq_radio(backend, radio_id, port)
-    caps = radio_info(radio_id)["capabilities"]
-    if not caps.get("chained_bursts") or not caps.get("timed_streams"):
-        pytest.skip(f"{backend}: no timed chained bursts")
     sizes = (20000, 20000, 5000)
     replies, messages = bursts_while(
         port, sum(sizes), chained_burst_requests(radio_id, sizes)
@@ -378,8 +418,9 @@ def test_chained_bursts(backend, radio_id):
     check_chain(backend, split_bursts(messages), sizes, start_ns, rate)
 
 
-def test_property(backend, radio_id):
-    """Property tree GET and LIST on UHD; UNSUPPORTED on Soapy."""
+def test_property(backend, info, radio_id):
+    """Property tree GET and LIST where the device has one, else
+    UNSUPPORTED."""
 
     def access(op, name):
         return {
@@ -400,7 +441,7 @@ def test_property(backend, radio_id):
         check=False,
     )
     assert "configure" in replies[0], replies[0]
-    if backend != "uhd":
+    if not info.get("capabilities", {}).get("property_tree"):
         assert replies[1]["error"]["code"] == "UNSUPPORTED", replies[1]
         return
     names = replies[1]["driver_access"]["names"]
@@ -446,8 +487,8 @@ def read_header(sock):
     return struct.unpack(">4sII", header)
 
 
-def test_rtltcp(backend, radio_id):
-    """rtl_tcp: the header, samples at 2.4 Msps and set_freq applied."""
+def open_rtltcp(backend, radio_id):
+    """A radio with a started rtl_tcp stream; its port."""
     port = free_port()
     call(
         [
@@ -463,6 +504,12 @@ def test_rtltcp(backend, radio_id):
             {"stream_start": {"stream_id": radio_id}},
         ]
     )
+    return port
+
+
+def test_rtltcp(backend, radio_id):
+    """rtl_tcp: the header, samples at the configured rate and set_freq applied."""
+    port = open_rtltcp(backend, radio_id)
     with socket.create_connection((HOST, port), timeout=10) as sock:
         magic, tuner, gains = read_header(sock)
         log(f"{backend}: rtl_tcp header {magic!r} tuner {tuner} gains {gains}")
@@ -512,8 +559,7 @@ def test_dump1090_pipe(backend):
     assert "100%" in err
 
 
-# Transmit checks keep to 0 dB of gain at 433.92 MHz and bursts of 50 ms or
-# less.
+# Transmit checks use the minimum gain, an ISM frequency and short bursts.
 TX_FREQ = "433.92M"
 TX_RATE = 1e6
 TX_SAMPLES = 40000
@@ -572,17 +618,26 @@ def run_tx_burst(backend, tmp_path, *args):
     return proc
 
 
-def test_tx_timed_burst(backend, tmp_path):
-    """A device-timed 40 ms burst is acknowledged with no underflow."""
+def require_tx(info, *capabilities):
+    """Skip unless the device transmits and has the capabilities."""
+    if not any(c.get("direction") == "TX" for c in info.get("channels", [])):
+        pytest.skip("no TX channel")
+    require(info, *capabilities)
+
+
+def test_tx_timed_burst(backend, info, tmp_path):
+    """A device-timed burst is acknowledged with no underflow."""
+    require_tx(info, "timed_streams")
     proc = run_tx_burst(backend, tmp_path, "--start-at", "+0.5", "--strict")
     assert proc.returncode == 0, proc.stderr
     assert "acknowledged before the timeout" not in proc.stderr, proc.stderr
     assert tx_counts(proc.stderr) == (0, 0), proc.stderr
 
 
-def test_tx_late_burst(backend, tmp_path):
+def test_tx_late_burst(backend, info, tmp_path):
     """A burst timed at the moment the stream started is reported late
     (once per late packet on some radios), and not acknowledged."""
+    require_tx(info, "timed_streams")
     proc = run_tx_burst(backend, tmp_path, "--start-at", "+0")
     assert proc.returncode == 0, proc.stderr
     assert tx_counts(proc.stderr)[1] >= 1, proc.stderr
@@ -597,8 +652,9 @@ def tx_streaming():
     )
 
 
-def test_tx_underflow(backend):
-    """A continuous stream starved between two 10 ms pieces underflows."""
+def test_tx_underflow(backend, info):
+    """A continuous stream starved between two pieces underflows."""
+    require_tx(info)
     piece = tone_cs16(10000)
     # pylint: disable-next=consider-using-with
     tx = subprocess.Popen(
@@ -621,3 +677,63 @@ def test_tx_underflow(backend):
     assert tx.wait(timeout=TIMEOUT) == 0, err
     log(f"{backend}: {last_line(err)}")
     assert tx_counts(err)[0] >= 1, err
+
+
+def test_v4_identity(v4):
+    """A Blog V4 reports the R828D and its tunable range, HF included."""
+    ranges = v4["channels"][0]["freq_ranges"]
+    log(f"V4: {v4['hardware_info']}, ranges {ranges}")
+    assert v4["hardware_key"] == "R828D"
+    assert [(float(r["min"]), float(r["max"])) for r in ranges] == [V4_RANGE]
+
+
+def test_v4_rtltcp_header(backend, v4, radio_id):
+    """A Blog V4's rtl_tcp header advertises the R828D and the R82xx gains."""
+    assert v4
+    port = open_rtltcp(backend, radio_id)
+    with socket.create_connection((HOST, port), timeout=10) as sock:
+        magic, tuner, gains = read_header(sock)
+    log(f"V4: rtl_tcp header {magic!r} tuner {tuner} gains {gains}")
+    assert (magic, tuner, gains) == (b"RTL0", V4_TUNER, R82XX_GAINS)
+
+
+@pytest.mark.parametrize("freq", [1090e6, V4_HF], ids=["1090M", "hf"])
+def test_v4_rx(backend, v4, freq, tmp_path):
+    """A Blog V4 receives with no errors or drops at 1090 MHz and at HF
+    through its upconverter."""
+    assert v4
+    base = tmp_path / "v4"
+    proc = run_rx(
+        backend,
+        *("--freq", str(freq), "--rate", "2.4e6", "--format", "cs16"),
+        *("--duration", "2", "-o", str(base)),
+    )
+    assert proc.returncode == 0, proc.stderr
+    log(f"V4 {freq / 1e6} MHz: {last_line(proc.stderr)}")
+    assert progress_counts(proc.stderr) == (0, 0), proc.stderr
+    meta, samples = load_sigmf(base)
+    assert len(samples) == int(2 * 2.4e6)
+    assert meta["captures"][0]["core:frequency"] == pytest.approx(freq, abs=1)
+    assert np.count_nonzero(samples) > len(samples) // 2
+
+
+def test_v4_biastee(backend, v4, radio_id):
+    """A Blog V4's bias tee setting reads back what was set, and is left
+    off."""
+    assert v4
+
+    def biastee(value):
+        return {
+            "driver_access": {
+                "radio_id": radio_id,
+                "kind": "SETTING",
+                "op": "SET",
+                "name": "biastee",
+                "value": {"s": value},
+            }
+        }
+
+    replies = call([radio_open(backend, radio_id), biastee("true"), biastee("false")])
+    values = [r["driver_access"]["value"]["s"] for r in replies[1:]]
+    log(f"V4: biastee read back {values}")
+    assert values == ["true", "false"]

@@ -7,6 +7,7 @@ add_library(
   event_bus.cpp
   executor.cpp
   radio_manager.cpp
+  rtlsdr_model.cpp
   rtltcp.cpp
   rtltcp_stream.cpp
   rx_path.cpp
@@ -29,6 +30,7 @@ target_link_libraries(
   PUBLIC sdrstream_common sdrstream_proto sdrstream_wire gRPC::grpc++ SoapySDR
          UHD::uhd PkgConfig::ZMQ spdlog::spdlog Threads::Threads)
 target_include_directories(sdrstreamd_core PRIVATE ${CPPZMQ_INCLUDE_DIR})
+target_link_libraries(sdrstreamd_core PRIVATE PkgConfig::RTLSDR)
 
 add_executable(sdrstreamd main.cpp)
 target_link_libraries(sdrstreamd PRIVATE sdrstreamd_core CLI11::CLI11)

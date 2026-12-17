@@ -117,11 +117,13 @@ protected:
     return c_.reply(req.id());
   }
 
-  void open(const std::string &fields = kOneChannel) {
+  void open(const std::string &fields = kOneChannel,
+            const std::string &extra_args = "") {
     const auto *info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto r = call("radio_open: {radio_id: r, driver_args: "
-                        "'driver=sdrstream_sim,serial=rtl-" +
-                        std::string(info->name()) + "', " + fields + "}");
+    const auto r =
+        call("radio_open: {radio_id: r, driver_args: "
+             "'driver=sdrstream_sim,serial=rtl-" +
+             std::string(info->name()) + extra_args + "', " + fields + "}");
     ASSERT_TRUE(r.has_configure()) << r.DebugString();
   }
 
@@ -364,6 +366,40 @@ TEST_F(RtlTcpTest, CommandsDriveTheRadio) {
   client.command(0x77, 5);
   ASSERT_TRUE(
       command_notice(client, "command 0x77 5 ignored: unknown command"));
+}
+
+TEST_F(RtlTcpTest, BlogV4) {
+  open("channels: [{channel: 0, freq: 1090e6, rate: 2.4e6}]",
+       ",rx_channels=1,tx_channels=0,driver_key=RTLSDR,hardware_key=R828D,"
+       "manufacturer=RTLSDRBlog,product=Blog V4,freq_range=24e6:1764e6,"
+       "tune_range=0:1766e6");
+  const auto info = call("radio_info: {radio_id: r}").radio_info();
+  EXPECT_EQ(info.hardware_info().at("model"), "RTL-SDR Blog V4");
+  ASSERT_EQ(info.channels_size(), 1);
+  ASSERT_EQ(info.channels(0).freq_ranges_size(), 1);
+  EXPECT_DOUBLE_EQ(info.channels(0).freq_ranges(0).min(), 500e3);
+  EXPECT_DOUBLE_EQ(info.channels(0).freq_ranges(0).max(), 1766e6);
+
+  const auto tuned = call("tune: {radio_id: r, freq: 7.1e6}");
+  ASSERT_EQ(tuned.tune().results_size(), 1) << tuned.DebugString();
+  EXPECT_DOUBLE_EQ(tuned.tune().results(0).centre(), 7.1e6);
+  EXPECT_DOUBLE_EQ(state().freq(), 7.1e6);
+
+  const auto port = create_rtl();
+  start("rtl");
+  RtlTcpTestClient client(port);
+  ASSERT_TRUE(client.wait_bytes(kHeader));
+  EXPECT_EQ(client.data().substr(0, kHeader),
+            std::string("RTL0\0\0\0\x06\0\0\0\x1d", kHeader));
+  client.command(0x01, 14200000);
+  ASSERT_TRUE(command_notice(client, "set_freq 14200000 applied"));
+  EXPECT_DOUBLE_EQ(state().freq(), 14.2e6);
+  client.command(0x0e, 1);
+  ASSERT_TRUE(command_notice(client, "set_bias_tee 1 applied"));
+  EXPECT_EQ(setting("biastee"), "true");
+  client.command(0x0e, 0);
+  ASSERT_TRUE(command_notice(client, "set_bias_tee 0 applied"));
+  EXPECT_EQ(setting("biastee"), "false");
 }
 
 TEST_F(RtlTcpTest, CommandsQueueBehindSessionCommands) {

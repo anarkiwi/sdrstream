@@ -1,5 +1,6 @@
 #include "sdrstreamd/soapy_device.hpp"
 #include "sdrstreamd/driver_value.hpp"
+#include "sdrstreamd/rtlsdr_model.hpp"
 
 #include "sdrstream/common/time.hpp"
 
@@ -98,6 +99,7 @@ SoapyDriverTraits soapy_driver_traits(const std::string &module) {
   static const std::map<std::string, SoapyDriverTraits> known = {
       {"uhd", {true, true, true}},
       {"sdrstream_sim", {true, true, true}},
+      {"rtlsdr", {false, false, false, false}},
   };
   const auto it = known.find(module);
   return it == known.end() ? SoapyDriverTraits{} : it->second;
@@ -134,13 +136,23 @@ v1::SampleFormat from_soapy_format(const std::string &name) {
   return v1::FORMAT_UNSPECIFIED;
 }
 
-SoapyDevice::SoapyDevice(const v1::RadioOpen &open) : open_(open) {
+SoapyDevice::SoapyDevice(const v1::RadioOpen &open)
+    : SoapyDevice(open, librtlsdr_usb_strings) {}
+
+SoapyDevice::SoapyDevice(const v1::RadioOpen &open,
+                         const UsbStringsLookup &usb_lookup)
+    : open_(open) {
   static std::once_flag log_once;
   std::call_once(log_once, [] { SoapySDR::registerLogHandler(&soapy_log); });
   dev_ = SoapySDR::Device::make(open.driver_args());
   try {
     driver_ = dev_->getDriverKey();
     module_ = soapy_module(open.driver_args(), driver_);
+    traits_ = soapy_driver_traits(module_);
+    usb_ = rtl_usb_strings(driver_, dev_->getHardwareInfo(), usb_lookup);
+    if (usb_) {
+      model_ = rtl_model(*usb_);
+    }
     if (open.format() != v1::FORMAT_UNSPECIFIED) {
       format_ = open.format();
     } else if (dev_->getNumChannels(SOAPY_SDR_RX) > 0) {
@@ -191,15 +203,18 @@ void SoapyDevice::check_channel(int dir, uint32_t channel) const {
   }
 }
 
+bool SoapyDevice::has_time(const std::string &what) const {
+  return traits_.hardware_time && dev_->hasHardwareTime(what);
+}
+
 v1::Capabilities SoapyDevice::capabilities() {
   v1::Capabilities c;
-  const bool hw_time = dev_->hasHardwareTime("");
-  const auto traits = soapy_driver_traits(module_);
+  const bool hw_time = has_time("");
   c.set_hardware_time(hw_time);
   c.set_timed_streams(hw_time);
-  c.set_timed_commands(hw_time && traits.timed_commands);
-  c.set_chained_bursts(traits.chained_bursts);
-  c.set_device_barrier(hw_time && traits.device_barrier);
+  c.set_timed_commands(hw_time && traits_.timed_commands);
+  c.set_chained_bursts(traits_.chained_bursts);
+  c.set_device_barrier(hw_time && traits_.device_barrier);
   c.set_pps(false);
   c.set_property_tree(false);
   c.set_registers(!dev_->listRegisterInterfaces().empty());
@@ -229,8 +244,21 @@ v1::RadioInfoReply SoapyDevice::info() {
   v1::RadioInfoReply r;
   r.set_driver(driver_);
   r.set_hardware_key(dev_->getHardwareKey());
+  auto &hw = *r.mutable_hardware_info();
   for (const auto &[k, v] : dev_->getHardwareInfo()) {
-    (*r.mutable_hardware_info())[k] = v;
+    hw[k] = v;
+  }
+  if (usb_) {
+    for (const auto &[k, v] : {std::pair{"manufacturer", usb_->manufacturer},
+                               std::pair{"product", usb_->product},
+                               std::pair{"serial", usb_->serial}}) {
+      if (!v.empty()) {
+        hw.insert({k, v});
+      }
+    }
+  }
+  if (model_) {
+    hw["model"] = model_->name;
   }
   *r.mutable_capabilities() = capabilities();
   for (const int dir : {SOAPY_SDR_RX, SOAPY_SDR_TX}) {
@@ -238,8 +266,14 @@ v1::RadioInfoReply SoapyDevice::info() {
       auto *c = r.add_channels();
       c->set_channel(static_cast<uint32_t>(ch));
       c->set_direction(proto_dir(dir));
-      for (const auto &range : dev_->getFrequencyRange(dir, ch)) {
-        *c->add_freq_ranges() = to_range(range);
+      if (model_ && dir == SOAPY_SDR_RX) {
+        auto *f = c->add_freq_ranges();
+        f->set_min(model_->min_freq);
+        f->set_max(model_->max_freq);
+      } else {
+        for (const auto &range : dev_->getFrequencyRange(dir, ch)) {
+          *c->add_freq_ranges() = to_range(range);
+        }
       }
       for (const auto &range : dev_->getSampleRateRange(dir, ch)) {
         *c->add_rate_ranges() = to_range(range);
@@ -587,7 +621,7 @@ v1::SetChannelsReply SoapyDevice::set_channels(const v1::SetChannels &cmd) {
 }
 
 v1::TimeReply SoapyDevice::get_time(const std::string &what) {
-  if (!dev_->hasHardwareTime(what)) {
+  if (!has_time(what)) {
     throw CommandError(v1::Error::UNSUPPORTED,
                        driver_ + " has no hardware time '" + what + "'");
   }
@@ -600,7 +634,7 @@ v1::TimeReply SoapyDevice::get_time(const std::string &what) {
 
 void SoapyDevice::set_time(const v1::SetTime &cmd) {
   const std::string what = cmd.at_next_pps() ? "PPS" : cmd.what();
-  if (!dev_->hasHardwareTime(what)) {
+  if (!has_time(what)) {
     throw CommandError(v1::Error::UNSUPPORTED,
                        driver_ + " has no hardware time '" + what + "'");
   }
@@ -774,7 +808,7 @@ RxRead SoapyDevice::read(void *const *buffs, size_t max, int64_t timeout_us) {
   const int ret = dev_->readStream(rx_stream_, buffs, max, flags, t,
                                    static_cast<long>(timeout_us));
   RxRead r;
-  r.has_time = (flags & SOAPY_SDR_HAS_TIME) != 0;
+  r.has_time = traits_.hardware_time && (flags & SOAPY_SDR_HAS_TIME) != 0;
   r.time_ns = t;
   if (ret >= 0) {
     r.n = static_cast<size_t>(ret);

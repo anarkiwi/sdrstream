@@ -266,6 +266,14 @@ private:
   long long cmdTime_ = 0;
 
   std::string serial_;
+  // Identity and frequency ranges, settable to emulate another driver.
+  std::string driverKey_;
+  std::string hardwareKey_;
+  std::string manufacturer_;
+  std::string product_;
+  // Reported RF range, and the range tunes are clamped to.
+  SoapySDR::Range freqRange_;
+  SoapySDR::Range tuneRange_;
   // With presence=PATH the device exists only while PATH does; while it is
   // missing reads fail (vanish=error) or time out (vanish=timeout).
   std::string presence_;

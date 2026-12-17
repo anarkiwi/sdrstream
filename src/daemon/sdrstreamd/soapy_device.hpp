@@ -1,10 +1,12 @@
 #pragma once
 
 #include "sdrstreamd/device.hpp"
+#include "sdrstreamd/rtlsdr_model.hpp"
 #include "sdrstreamd/rx_path.hpp"
 #include "sdrstreamd/tx_path.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,9 @@ struct SoapyDriverTraits {
   bool timed_commands = false;
   bool chained_bursts = false;
   bool device_barrier = false;
+  // False where the module's hardware time is not a device clock that
+  // stream timestamps and timed stream commands can rely on.
+  bool hardware_time = true;
 };
 SoapyDriverTraits soapy_driver_traits(const std::string &module);
 
@@ -39,6 +44,9 @@ v1::SampleFormat from_soapy_format(const std::string &name);
 class SoapyDevice : public Device, private RxSource, private TxTarget {
 public:
   explicit SoapyDevice(const v1::RadioOpen &open);
+  // Reads an rtlsdr device's USB strings through usb_lookup when its
+  // hardware info does not report them.
+  SoapyDevice(const v1::RadioOpen &open, const UsbStringsLookup &usb_lookup);
   ~SoapyDevice() override;
 
   v1::RadioInfoReply info() override;
@@ -70,6 +78,7 @@ private:
   void close_tx();
   std::vector<uint32_t> default_rx_channels() const;
   void check_channel(int dir, uint32_t channel) const;
+  bool has_time(const std::string &what) const;
   void apply_channel(const v1::ChannelConfig &c, const At &at);
   v1::ChannelState state(int dir, uint32_t channel) const;
   v1::DriverAccessReply setting(const v1::DriverAccess &cmd, const At &at);
@@ -81,6 +90,9 @@ private:
   const v1::RadioOpen open_;
   std::string driver_;
   std::string module_;
+  SoapyDriverTraits traits_;
+  std::optional<UsbStrings> usb_;
+  std::optional<RtlModel> model_;
   v1::SampleFormat format_ = v1::CS16;
   SoapySDR::Stream *rx_stream_ = nullptr;
   std::vector<uint32_t> rx_channels_;
