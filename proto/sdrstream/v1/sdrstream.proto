@@ -340,6 +340,8 @@ message ZmqTransport {
   uint32 items_per_message = 6; // 0: one driver read per message
   // RX: each message as one independent frame; TX streams take none.
   Compression compression = 7;
+  // RX: when set, gate the samples as gr pwr_squelch_cc, before compression.
+  Squelch squelch = 8;
 }
 
 message Compression {
@@ -350,6 +352,17 @@ message Compression {
   }
   Codec codec = 1;
   int32 level = 2; // 0: the codec default (zstd 1)
+}
+
+// Closed samples are sent as the format's zero, every channel alike.
+message Squelch {
+  double threshold_db = 1;   // open when the filtered |x|^2 (full scale 1) >= this, dBFS
+  double alpha = 2;          // power IIR gain in (0, 1], as gr pwr_squelch_cc; 0: from tau
+  double tau = 3;            // power IIR time constant, seconds; used when alpha is 0
+  uint32 ramp = 4;           // raised-cosine edge, samples; 0 none
+  double hold = 5;           // seconds kept open after power falls below threshold; 0 as gr
+  bool tags = 6;             // squelch_sob / squelch_eob tags, as gr
+  optional uint32 trigger_channel = 7; // a stream channel number; default the max power over them
 }
 
 message RtlTcpTransport {
@@ -378,6 +391,7 @@ message StreamCreateReply {
   uint32 max_packet_samples = 2;
   uint32 item_size = 3; // bytes per item on the wire
   Compression compression = 4; // as applied, level resolved
+  Squelch squelch = 5;         // as applied, alpha resolved
 }
 
 message StreamStart { string stream_id = 1; }
@@ -576,6 +590,8 @@ message StreamStats {
   uint64 late = 9;   // TX: bursts the device reported late and dropped
   uint64 bursts = 10; // TX: bursts the device acknowledged as sent
   uint64 wire_bytes = 11; // RX ZeroMQ: bytes sent, after compression
+  uint64 squelch_open_items = 12; // RX: items the squelch passed, ramps included
+  uint64 squelch_opens = 13;      // RX: times the squelch opened
 }
 
 message Notice {

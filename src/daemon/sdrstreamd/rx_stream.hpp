@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sdrstream/dsp/squelch.hpp"
 #include "sdrstream/wire/wire.hpp"
 #include "sdrstreamd/data_stream.hpp"
 #include "sdrstreamd/rx_path.hpp"
@@ -23,6 +24,20 @@ class socket_t;
 
 namespace sdrstreamd {
 
+// Throws CommandError INVALID_ARGUMENT unless squelch suits a receive
+// stream on channels: for a non-finite threshold, alpha outside [0, 1],
+// alpha 0 without a positive tau, a negative hold, a ramp too long or a
+// trigger channel not among channels.
+void check_squelch(const v1::Squelch &squelch,
+                   const std::vector<uint32_t> &channels);
+
+// The squelch as applied, checked as check_squelch does: alpha resolved
+// from tau at rate, the sample rate of its reference channel (the trigger
+// channel, else the first). Throws CommandError FAILED_PRECONDITION for a
+// tau without a known rate.
+v1::Squelch resolve_squelch(const v1::Squelch &squelch,
+                            const std::vector<uint32_t> &channels, double rate);
+
 // A receive data stream: the chunks of one radio's reader for a subset of
 // its channels, converted to the wire format and sent over ZeroMQ PUB or
 // PUSH, one endpoint per channel (SEPARATE) or one for all (INTERLEAVED).
@@ -35,15 +50,24 @@ namespace sdrstreamd {
 // idle or the stream stops, since GNU Radio drops tags outside a message's
 // items. Message offsets count items of the radio
 // since the stream was created, so they skip where items were not sent.
+//
+// With a squelch, the sender thread gates each chunk's channels in the wire
+// format before they are interleaved or compressed, tagging squelch_sob and
+// squelch_eob on every endpoint. Its filter gain (from tau) and hold follow
+// the reference channel's rate. Starting the stream resets it to muted; a
+// squelch_eob goes on the first item after the start if a squelch_sob was
+// sent without one. Dropped chunks leave its state as it was.
 class RxStream : public DataStream, public RxSink {
 public:
   static constexpr size_t kQueueDepth = 64;
 
   // Binds (or connects) the sockets, applying ipc_access to bound ipc://
-  // endpoints. Throws CommandError.
+  // endpoints. rate is that of the squelch's reference channel, for a
+  // squelch whose alpha is from tau. Throws CommandError.
   RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
            v1::SampleFormat host_format, uint64_t base_offset,
-           const std::optional<SocketAccess> &ipc_access = std::nullopt);
+           const std::optional<SocketAccess> &ipc_access = std::nullopt,
+           double rate = 0);
   ~RxStream() override;
   RxStream(const RxStream &) = delete;
   RxStream &operator=(const RxStream &) = delete;
@@ -63,12 +87,15 @@ public:
   v1::SampleFormat wire_format() const { return wire_format_; }
   // As applied, level resolved.
   const v1::Compression &compression() const { return codec_.compression(); }
+  // As applied, alpha resolved; unset without a squelch.
+  const std::optional<v1::Squelch> &squelch() const { return squelch_cfg_; }
   v1::StreamStats stats() const override;
 
 private:
   struct Item {
     RxChunkPtr chunk; // null: flush what is held
     std::vector<RxTag> extra;
+    bool restart = false; // the first item since the stream started
   };
   // Items for the endpoints, held until items_per_message are ready.
   struct Out {
@@ -80,7 +107,12 @@ private:
 
   void loop();
   void process(const Item &item);
-  Out convert(const Item &item) const;
+  Out convert(const Item &item);
+  // Gate the chunk's channels (in the wire format) in place, appending
+  // squelch tags.
+  void gate(const Item &item, std::vector<std::string> &channels,
+            std::vector<RxTag> &tags);
+  void set_squelch_rate(double rate);
   void append(Out out);
   // False if the stream is closing; what was held is discarded.
   bool send(Out &out, size_t n);
@@ -98,6 +130,12 @@ private:
   std::vector<std::string> endpoints_;
   // Used by the sender thread only.
   sdrstream::wire::Codec codec_;
+  std::optional<v1::Squelch> squelch_cfg_;
+  std::unique_ptr<sdrstream::dsp::PowerSquelch> squelch_;
+  std::optional<size_t> trigger_;
+  uint32_t squelch_ref_ = 0;
+  double squelch_rate_ = 0;
+  bool squelch_tagged_open_ = false;
 
   mutable std::mutex m_;
   std::condition_variable cv_;
@@ -105,6 +143,7 @@ private:
   bool running_ = true;
   bool started_ = false;
   bool fresh_ = false;
+  bool restart_ = false;
   bool gap_ = false;
   int64_t gap_time_ns_ = 0;
   std::vector<RxTag> carried_;
@@ -118,6 +157,8 @@ private:
   std::atomic<uint64_t> wire_bytes_{0};
   std::atomic<uint64_t> overflows_{0};
   std::atomic<uint64_t> dropped_{0};
+  std::atomic<uint64_t> squelch_passed_{0};
+  std::atomic<uint64_t> squelch_opens_{0};
   mutable std::mutex rate_m_;
   int64_t window_start_ns_ = 0;
   uint64_t window_items_ = 0;

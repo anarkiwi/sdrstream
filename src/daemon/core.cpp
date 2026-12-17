@@ -1003,6 +1003,9 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   if (std::set<uint32_t>(chans.begin(), chans.end()).size() != chans.size()) {
     throw CommandError(v1::Error::INVALID_ARGUMENT, "stream channels repeat");
   }
+  if (cmd.zmq().has_squelch()) {
+    check_squelch(cmd.zmq().squelch(), chans);
+  }
   bool missing = false;
   for (const auto ch : chans) {
     missing |= all.insert(ch).second;
@@ -1024,13 +1027,25 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   }
   std::shared_ptr<DataStream> stream;
   std::shared_ptr<RxSink> sink;
+  std::optional<v1::Squelch> squelch;
   if (rtl) {
     auto s = make_rtltcp(radio, cmd, chans.front());
     stream = s;
     sink = s;
   } else {
-    auto s = std::make_shared<RxStream>(cmd, chans, streamer.format,
-                                        rx->offset(), options_.ipc_access);
+    // The squelch's reference channel: its trigger channel, else the first.
+    const auto &sq = cmd.zmq().squelch();
+    const uint32_t ref =
+        sq.has_trigger_channel() ? sq.trigger_channel() : chans.front();
+    double rate = 0;
+    for (size_t i = 0; i < streamer.channels.size(); ++i) {
+      if (streamer.channels[i] == ref && i < streamer.rate.size()) {
+        rate = streamer.rate[i];
+      }
+    }
+    auto s = std::make_shared<RxStream>(
+        cmd, chans, streamer.format, rx->offset(), options_.ipc_access, rate);
+    squelch = s->squelch();
     stream = s;
     sink = s;
   }
@@ -1062,6 +1077,9 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   reply.set_item_size(stream->item_size());
   if (!rtl) {
     *reply.mutable_compression() = compression;
+  }
+  if (squelch) {
+    *reply.mutable_squelch() = *squelch;
   }
   return reply;
 }
@@ -1115,6 +1133,10 @@ Core::stream_create_tx(const Ctx &ctx, const std::shared_ptr<Radio> &radio,
                        "transmit streams take samples over ZeroMQ");
   }
   const auto compression = stream_compression(cmd);
+  if (cmd.zmq().has_squelch()) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "transmit streams take no squelch");
+  }
   auto *tx = radio->device->tx_path();
   if (!tx) {
     throw CommandError(v1::Error::UNSUPPORTED,
