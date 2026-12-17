@@ -96,7 +96,11 @@ public:
   // Samples a squelch passed of those received; from the first call the
   // line shows the open fraction.
   void set_squelch(uint64_t open, uint64_t samples);
-  // That field, e.g. ", open 12.5%"; empty before set_squelch.
+  // The squelch's estimated noise floor, dBFS; from the first call the line
+  // shows it.
+  void set_floor(double db);
+  // Those fields, e.g. ", open 12.5%, floor -42.1 dBFS"; empty before
+  // either is set.
   std::string squelch_fields() const;
   // elapsed: seconds since the start; rate: samples per second, or none
   // while waiting for the first sample.
@@ -126,6 +130,7 @@ private:
   bool squelch_ = false;
   uint64_t squelch_open_ = 0;
   uint64_t squelch_samples_ = 0;
+  std::optional<double> floor_db_;
   bool drawn_ = false;
   std::string label_;
   void draw(uint64_t samples, const std::string &fields);

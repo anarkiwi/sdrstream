@@ -126,23 +126,35 @@ Attempt failed(const std::string &error, bool retryable = true) {
   return {Attempt::Outcome::FAILED, error, retryable, 0};
 }
 
-// The radio's notices: whether it was lost, and why.
+// The radio's notices: whether it was lost, and why, and the squelch noise
+// floor of its stream's periodic stats.
 class LostWatch {
 public:
   void on_notice(const std::string &radio_id, const v1::Notice &n) {
-    if (n.has_radio_lost() && n.radio_id() == radio_id) {
-      std::lock_guard lock(m_);
+    if (n.radio_id() != radio_id) {
+      return;
+    }
+    std::lock_guard lock(m_);
+    if (n.has_radio_lost()) {
       reason_ = n.radio_lost().reason();
+    }
+    if (n.has_stats() && n.stats().has_squelch_noise_floor_db()) {
+      floor_db_ = n.stats().squelch_noise_floor_db();
     }
   }
   std::optional<std::string> reason() const {
     std::lock_guard lock(m_);
     return reason_;
   }
+  std::optional<double> floor_db() const {
+    std::lock_guard lock(m_);
+    return floor_db_;
+  }
 
 private:
   mutable std::mutex m_;
   std::optional<std::string> reason_;
+  std::optional<double> floor_db_;
 };
 
 // Open the radio, stream from it and record until done, stopped or failed.
@@ -363,6 +375,9 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
       st.squelch_meter.add(r.offset, r.n, r.tags);
       st.progress->set_squelch(st.squelch_meter.open(),
                                st.squelch_meter.samples());
+    }
+    if (const auto floor = lost->floor_db()) {
+      st.progress->set_floor(*floor);
     }
     if (!recorder.add(r, ptrs, r.error.empty() ? r.n : 0)) {
       return end({Attempt::Outcome::DONE, {}, false, 0});

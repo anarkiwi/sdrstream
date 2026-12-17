@@ -325,7 +325,7 @@ Tags on RX streams:
 | `rx_eob` | bool | the last sample of a burst |
 | `rx_error` | dict `{kind, time}` | the first sample after the error, with the `rx_time` that follows it |
 | `sdrstream_marker` | uint64 | where a `mark_streams` barrier was reached |
-| `squelch_sob` | nil | with a squelch, the item after the one where it is fully open |
+| `squelch_sob` | nil | with a squelch, the item after the one where it is fully open (with an extension, the first item it outputs open) |
 | `squelch_eob` | nil | with a squelch, the first item it outputs closed |
 | request `tags` | as given | where that command took effect |
 
@@ -392,53 +392,120 @@ or `cf32` much more.
 squelch is open and replaced by the format's zero (`cu8`: 127) while it is
 closed, so offsets and rates are unchanged and long closed stretches
 compress to almost nothing. It is `sdrstream_dsp`'s `PowerSquelch`, using
-VOLK, and matches GNU Radio sample for sample and tag for tag:
+VOLK. Without extensions (below) it matches GNU Radio sample for sample
+and tag for tag:
 
 | field | meaning |
 |---|---|
-| `threshold_db` | open when the filtered power reaches this, dBFS (`\|x\|^2`, full scale 1) |
+| `threshold_db` | open when the filtered power reaches this: dBFS (`\|x\|^2`, full scale 1), or dB above the noise floor with `NOISE_FLOOR` |
 | `alpha` | power filter `y = alpha \|x\|^2 + (1 - alpha) y`, in (0, 1]; 0 takes it from `tau` |
 | `tau` | the filter's time constant, seconds: `alpha = 1 - exp(-1 / (tau rate))` |
 | `ramp` | raised-cosine attack and decay, samples; 0 opens and closes abruptly |
 | `hold` | seconds kept open after the power falls below the threshold, restarted whenever it reaches it again; 0 closes at once, as GNU Radio |
 | `tags` | `squelch_sob` and `squelch_eob` tags |
 | `trigger_channel` | the radio channel whose power opens it; unset, the largest power of the stream's channels at each sample |
+| `reference` | `ABSOLUTE` (unspecified) or `NOISE_FLOOR`: the threshold is relative to the estimated noise floor |
+| `noise_window` | `NOISE_FLOOR`: seconds of history the floor is estimated from; 0 is 0.5 |
+| `pre` | seconds opened ahead of the item where the squelch opens; needs `ramp` 0 |
+| `min_open` | seconds the squelch stays open at least, from the item where it opens |
+
+`NOISE_FLOOR`, `pre` and `min_open` are the extensions. A positive `pre`
+or `min_open` is at least one item.
 
 Each stream's sender thread gates every channel of a chunk identically in
 the wire format, before interleaving and compression; the radio's reader
-thread is not involved. Tags are placed as GNU Radio places them, valued
-PMT_NIL (`Value.nil`): `squelch_sob` on the item after the squelch becomes
-fully open (after the ramp; so the opening item, and a ramp's items,
-precede it) and `squelch_eob` on the first item output closed. Without a
-ramp, a squelch that closes on the item after it opened puts both on that
-item. They go to every endpoint of the stream, and need `ZmqTransport.tags`
-to be sent.
+thread is not involved. Tags are valued PMT_NIL (`Value.nil`), go to every
+endpoint of the stream, and need `ZmqTransport.tags` to be sent. Without
+extensions they are placed as GNU Radio places them: `squelch_sob` on the
+item after the squelch becomes fully open (after the ramp; so the opening
+item, and a ramp's items, precede it) and `squelch_eob` on the first item
+output closed. Without a ramp, a squelch that closes on the item after it
+opened puts both on that item. With an extension, `squelch_sob` goes on
+the first item output open (the first of `pre`, or of a ramp with a
+non-zero gain) and `squelch_eob` on the first item output closed, so every
+item from a `squelch_sob` up to its `squelch_eob` is passed.
 
-`tau` and `hold` are converted to samples at the rate of the reference
-channel (the trigger channel, else the first): at creation, and again
-wherever its rate changes (`rx_rate`), keeping the filtered power and
-state. `StreamCreateReply.squelch` is the squelch as applied, `alpha`
-resolved at the rate when it was created. Starting the stream (and so
-restarting it after a stop) resets the squelch to muted with zero power;
-if a `squelch_sob` was sent without its `squelch_eob`, the first item after
-the start carries the `squelch_eob`, so they always pair. Chunks dropped
-for a full queue leave the state as it was, as GNU Radio would see samples
-lost before it. `StreamStats.squelch_open_items` counts items passed with a
-non-zero gain (ramps included) and `squelch_opens` the times it began to
-open.
+Noise floor. The power the squelch is triggered by (`|x|^2` per item, the
+largest over the stream's channels or that of `trigger_channel`) is
+averaged over blocks of about 50 us (at least 16 items). The floor is the
+25th percentile of the block means of the last `noise_window`, divided by
+that percentile's ratio to the mean for complex Gaussian noise
+(Wilson-Hilferty), so for Gaussian noise it is the mean noise power. It
+is recomputed every 1/64 of the window, so the cost per item is bounded
+and nothing is allocated once running. Bursts in fewer than about three
+blocks in four barely move it; a step in the noise level is
+followed within about a window (a quarter of it for a fall, three
+quarters for a rise). The threshold is the floor times
+`10^(threshold_db / 10)`, and the floor of all-zero input is -200 dBFS,
+so silence stays closed. Until the first window is full the squelch passes
+everything (a `squelch_sob` on the first item, a `squelch_eob` where it
+first closes), so nothing is lost while it learns.
+
+`pre` needs to know whether the squelch opens up to `pre` items later, so
+the sender thread holds the last `pre` items of the stream, with their
+tags, until later items decide them; they are then gated and sent at their
+own offsets, each once. When the stream is idle (its radio stopped, or the
+bursts it was asked for ended) or stopped, the held items are gated with
+what is known and sent; an item opened ahead cannot be one already sent,
+so after an idle the first items may open later than `pre` ahead. Items
+held for `items_per_message` are sent then too. `min_open` keeps the
+squelch open for that many items from the item where it opened, as well as
+any `hold` after the power falls.
+
+`tau`, `hold`, `pre`, `min_open` and the noise block are converted to items
+at the rate of the reference channel (the trigger channel, else the first):
+at creation, and again wherever its rate changes (`rx_rate`), keeping the
+filtered power and state. The noise window keeps its count of blocks, so
+at another rate the history and floor carry over and a partial block
+restarts; if the count changes (blocks at their 16 item minimum) the
+history restarts, the floor in use being kept until it is full again.
+`StreamCreateReply.squelch` is the squelch as applied: `alpha` resolved
+at the rate when it was created, `reference` `ABSOLUTE` when unspecified,
+and a `NOISE_FLOOR` `noise_window` of 0 as 0.5. Starting the stream (and
+so restarting it after a stop) resets the squelch to muted with zero power
+and, with `NOISE_FLOOR`, a new warm-up; if a `squelch_sob` was sent
+without its `squelch_eob`, the first item after the start carries the
+`squelch_eob`, so they always pair. Chunks dropped for a full queue leave
+the state as it was, as GNU Radio would see samples lost before it.
+`StreamStats.squelch_open_items` counts items passed with a non-zero gain
+(ramps included), `squelch_opens` the times it began to open (with an
+extension, the times the output opened), and `squelch_noise_floor_db` the
+floor in dBFS once estimated.
 
 A squelch on a transmit stream is `UNSUPPORTED`; a non-finite threshold,
 `alpha` outside [0, 1], `alpha` 0 without a positive `tau`, a negative
-`hold`, a `ramp` over 2^20 or a `trigger_channel` that is not a stream
-channel `INVALID_ARGUMENT`; `tau` without a known rate
-`FAILED_PRECONDITION`. rtl_tcp streams have none.
+`hold`, a `ramp` over 2^20, a `trigger_channel` that is not a stream
+channel, an unknown `reference`, a `noise_window` outside [0, 10] s, a
+`pre` outside [0, 1] s or with a `ramp`, or a negative or non-finite
+`min_open` `INVALID_ARGUMENT`; `tau`, `NOISE_FLOOR`, `pre` or `min_open`
+without a known rate `FAILED_PRECONDITION`. rtl_tcp streams have none.
 
-For ADS-B (Mode S frames of 8 us preamble and 112 us of pulse position
-data), an envelope to start from is a threshold some dB above the noise
-floor, a time constant around a pulse (`--squelch-tau 1u`), and a hold
-longer than the longest gap between a frame's pulses (2 us, in the
-preamble), e.g. `--squelch-hold 5u`, so that each frame passes whole and
-little else does.
+For ADS-B (Mode S: an 8 us preamble of 0.5 us pulses at 0, 1, 3.5 and
+4.5 us, then 56 or 112 us of pulse position data), `sdrstreamctl`'s
+`--squelch-auto` (preset `adsb`) is `NOISE_FLOOR` at 7 dB, `tau` 1 us (about
+a pulse), `pre` 10 us (the trigger's latency, the preamble and quiet ahead
+of it), `hold` 8 us (longer than any gap between a frame's pulses) and
+`min_open` 125 us (a 112 bit frame), so each frame passes whole. The
+threshold is the lowest whose open fraction on noise alone is negligible:
+`tools/squelch_sim.py` runs this estimator and gate over complex Gaussian
+noise at 2.4 Msps (unquantized and as CU8 with 2 to 8 LSB of noise alike):
+
+| threshold, dB above the floor | open, % of items | opens per second |
+|---|---|---|
+| 6 | 3.2 | 240 |
+| 6.5 | 0.81 | 60 |
+| 7 | 0.17 | 13 |
+| 7.5 | 0.030 | 2.2 |
+| 8 | 0.004 | 0.3 |
+| 9 | 0 | 0 |
+
+Through the 1 us filter a frame's power reaches about half that of its
+pulses, so they need about 3 dB more than the threshold. `--squelch-auto
+--squelch 9` trades a little sensitivity for no noise-only opens in the
+simulation. The `dump1090`
+test stage checks that recordings with and without `--squelch-auto`
+decode the same messages, with the squelch open for under 1% of items
+after the floor is learnt.
 
 ### Transmit
 
@@ -575,7 +642,7 @@ asks for a compressed stream and reads it with the compression the server
 applied. A progress line on stderr shows samples, rate, errors, drops,
 the data rate on the wire (Mbps), the compression ratio when compressing,
 the fraction of samples the squelch passed (from its tags) when squelching,
-elapsed and remaining time; the rates count from the first sample
+its noise floor with `NOISE_FLOOR`, elapsed and remaining time; the rates count from the first sample
 received, and read `waiting` before it (e.g. until a timed start). When
 the reader of `-o -` exits, or on Ctrl-C, `rx` finishes the recording and
 exits 0.
@@ -584,8 +651,18 @@ Squelch flags, for `rx` and `stream create`: `--squelch DB` enables it with
 that threshold (write negative values `--squelch=-40`, or after `--squelch`
 as their own argument), `--squelch-alpha A` (default 1e-4, GNU Radio's) or
 `--squelch-tau SECONDS`, `--squelch-ramp SAMPLES`, `--squelch-hold
-SECONDS`, `--squelch-tags/--no-squelch-tags` (default on) and
-`--squelch-channel N`. The others without `--squelch` are an error.
+SECONDS`, `--squelch-tags/--no-squelch-tags` (default on),
+`--squelch-channel N`, `--squelch-reference absolute|noise` (with `noise`,
+`--squelch` is dB above the noise floor), `--squelch-pre SECONDS`,
+`--squelch-min-open SECONDS` and `--squelch-noise-window SECONDS`.
+`--squelch-auto [PRESET]` enables the preset `adsb` (the only one, and the
+default): `--squelch-reference noise --squelch 7 --squelch-tau 1u
+--squelch-pre 10u --squelch-hold 8u --squelch-min-open 125u`
+([Squelch](#squelch)); the other squelch flags given override it, so with it
+`--squelch DB` is dB above the floor. The others without `--squelch` or
+`--squelch-auto` are an error. With a `NOISE_FLOOR` squelch, `rx`'s
+progress line shows the floor (`floor -42.1 dBFS`) from the stream stats
+the server sends every `--status-interval` (default 5 s; not with 0).
 
 An attempt fails when the server cannot be reached or the session ends,
 the radio cannot be opened or its stream made or started, the server
@@ -712,6 +789,9 @@ sdrstreamctl rx -s unix:/run/sdrstream/sdrstream.sock -c adsb.yaml --format cu8 
   | dump1090 --ifile - --iformat UC8 --write-json /dev/shm
 ```
 
+To send only the frames (zero between them, which compresses to almost
+nothing), add `--compress zstd --squelch-auto` ([Squelch](#squelch)).
+
 The `dump1090` test stage runs both against `soapy_sim` with
 `signal=adsb`, which transmits DF17 identification and airborne position
 squitters, and checks the aircraft in `aircraft.json`; it also restarts the
@@ -808,7 +888,9 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 
 - Unit tests (GoogleTest): framing and PMT encoding, zstd message
   compression (round trips, independent frames, malformed frames), the
-  power squelch against GNU Radio fixtures in every format, rtl_tcp,
+  power squelch against GNU Radio fixtures in every format, its noise floor
+  estimate (Gaussian noise levels, sparse bursts, steps, warm-up), `pre`
+  across call splits and `min_open`, the `adsb` preset on noise, rtl_tcp,
   format conversion, scheduler, sequences, config parsing, SigMF, channel
   realignment.
 - End to end against `soapy_sim`: sessions over TCP and the Unix socket,
@@ -816,7 +898,9 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   barriers, driver access and restore, session cleanup, the synchronized
   two-channel start, compressed and uncompressed streams of one radio
   carrying the same samples and tags, squelched streams gating a plain
-  stream's samples per channel, across rate changes and restarts. Transmit streams: the sim's capture holds exactly the
+  stream's samples per channel, across rate changes and restarts, and
+  with `pre` keeping offsets and tags and sending held items when idle or
+  stopped. Transmit streams: the sim's capture holds exactly the
   samples sent, timed bursts start at their device time, late bursts and
   underflows are reported, one and two channels, wire format conversion,
   SUB and connect, stop and delete. `tx`: SigMF of every datatype, repeats,
@@ -846,7 +930,8 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   transmit stream, squelched streams matching GNU Radio's
   `pwr_squelch_cc` on a plain stream sample for sample and tag for tag,
   gr-osmosdr's rtl_tcp source, dump1090 reading from `sdrstreamctl rx`,
-  plain or squelched and compressed.
+  plain or squelched and compressed, and decoding the same messages from
+  recordings with and without `--squelch-auto`.
 - Coverage above 85% (gcovr); clang-format LLVM.
 - Hardware: `tools/hw-check.sh` runs `tests/hardware` against an attached
   radio, per backend: enumeration, SigMF capture with no errors or drops

@@ -86,7 +86,8 @@ v1::StreamCreate build_stream_create(const StreamOptions &o) {
   sc.set_lifetime(v1::PERSISTENT);
   if (!o.rtltcp.empty()) {
     if (!o.socket.empty() || !o.endpoints.empty() || o.connect || o.tags ||
-        !o.compress.empty() || !o.squelch.threshold.empty()) {
+        !o.compress.empty() || !o.squelch.threshold.empty() ||
+        !o.squelch.preset.empty()) {
       throw UsageError("--rtltcp cannot be combined with ZeroMQ options");
     }
     auto *r = sc.mutable_rtltcp();

@@ -326,6 +326,101 @@ TEST(CtlStreamCreate, Squelch) {
   EXPECT_THROW(ctl::build_stream_create(o), UsageError);
 }
 
+TEST(CtlStreamCreate, SquelchAuto) {
+  ctl::SquelchOptions o;
+  o.preset = "adsb";
+  auto sq = *ctl::parse_squelch(o);
+  EXPECT_EQ(sq.reference(), v1::Squelch::NOISE_FLOOR);
+  EXPECT_EQ(sq.threshold_db(), 7.0);
+  EXPECT_EQ(sq.alpha(), 0.0);
+  EXPECT_DOUBLE_EQ(sq.tau(), 1e-6);
+  EXPECT_DOUBLE_EQ(sq.pre(), 1e-5);
+  EXPECT_DOUBLE_EQ(sq.hold(), 8e-6);
+  EXPECT_DOUBLE_EQ(sq.min_open(), 1.25e-4);
+  EXPECT_EQ(sq.noise_window(), 0.0);
+  EXPECT_EQ(sq.ramp(), 0u);
+  EXPECT_TRUE(sq.tags());
+  EXPECT_EQ(sq.SerializeAsString(),
+            ctl::squelch_preset("ADSB").SerializeAsString());
+
+  // Flags given override the preset; --squelch is then dB above the floor.
+  o.threshold = "10";
+  o.alpha = "0.5";
+  o.pre = "0";
+  o.min_open = "200u";
+  o.noise_window = "1";
+  o.hold = "2u";
+  o.tags = false;
+  sq = *ctl::parse_squelch(o);
+  EXPECT_EQ(sq.threshold_db(), 10.0);
+  EXPECT_EQ(sq.alpha(), 0.5);
+  EXPECT_EQ(sq.tau(), 0.0);
+  EXPECT_EQ(sq.pre(), 0.0);
+  EXPECT_DOUBLE_EQ(sq.min_open(), 2e-4);
+  EXPECT_EQ(sq.noise_window(), 1.0);
+  EXPECT_DOUBLE_EQ(sq.hold(), 2e-6);
+  EXPECT_FALSE(sq.tags());
+  EXPECT_EQ(sq.reference(), v1::Squelch::NOISE_FLOOR);
+  o.reference = "Absolute";
+  EXPECT_EQ(ctl::parse_squelch(o)->reference(), v1::Squelch::ABSOLUTE);
+  o.reference = "relative";
+  EXPECT_THROW(ctl::parse_squelch(o), UsageError);
+  o.reference.clear();
+  o.preset = "vhf";
+  EXPECT_THROW(ctl::parse_squelch(o), UsageError);
+
+  // Without a preset, the reference and timing flags apply to --squelch.
+  ctl::SquelchOptions plain;
+  plain.threshold = "12";
+  plain.reference = "noise";
+  plain.pre = "5u";
+  sq = *ctl::parse_squelch(plain);
+  EXPECT_EQ(sq.reference(), v1::Squelch::NOISE_FLOOR);
+  EXPECT_EQ(sq.alpha(), 1e-4);
+  EXPECT_DOUBLE_EQ(sq.pre(), 5e-6);
+  for (auto field :
+       {&ctl::SquelchOptions::reference, &ctl::SquelchOptions::pre,
+        &ctl::SquelchOptions::min_open, &ctl::SquelchOptions::noise_window}) {
+    ctl::SquelchOptions lone;
+    lone.*field = "1";
+    EXPECT_THROW(ctl::parse_squelch(lone), UsageError);
+  }
+
+  ctl::StreamOptions so;
+  so.stream_id = "s";
+  so.radio = "r";
+  so.squelch.preset = "adsb";
+  EXPECT_EQ(ctl::build_stream_create(so).zmq().squelch().reference(),
+            v1::Squelch::NOISE_FLOOR);
+  so.rtltcp = "0.0.0.0:1234";
+  EXPECT_THROW(ctl::build_stream_create(so), UsageError);
+}
+
+TEST(CtlStreamCreate, SquelchAutoFlag) {
+  const auto parse = [](std::vector<std::string> args) {
+    CLI::App app;
+    ctl::SquelchOptions o;
+    ctl::add_squelch_options(&app, o);
+    std::string output;
+    app.add_option("-o", output);
+    std::reverse(args.begin(), args.end());
+    app.parse(args);
+    return o;
+  };
+  EXPECT_EQ(parse({}).preset, "");
+  EXPECT_EQ(parse({"--squelch-auto"}).preset, "adsb");
+  EXPECT_EQ(parse({"--squelch-auto", "-o", "-"}).preset, "adsb");
+  EXPECT_EQ(parse({"--squelch-auto=adsb"}).preset, "adsb");
+  const auto o = parse({"--squelch-auto", "--squelch=10", "--squelch-reference",
+                        "absolute", "--squelch-pre", "2u", "--squelch-min-open",
+                        "1m", "--squelch-noise-window", "0.25"});
+  EXPECT_EQ(o.threshold, "10");
+  EXPECT_EQ(o.reference, "absolute");
+  EXPECT_EQ(o.pre, "2u");
+  EXPECT_EQ(o.min_open, "1m");
+  EXPECT_EQ(o.noise_window, "0.25");
+}
+
 TEST(CtlSquelchMeter, OpenFromTags) {
   const auto tag = [](uint64_t offset, std::string_view key) {
     return wire::Tag{offset, std::string(key), {}};
@@ -444,6 +539,11 @@ TEST(CtlProgress, Wire) {
   p.update(0, 0, 0);
   EXPECT_NE(err.str().find("ratio 3.50, open 12.5%]"), std::string::npos)
       << err.str();
+  p.set_floor(-42.06);
+  EXPECT_EQ(p.squelch_fields(), ", open 12.5%, floor -42.1 dBFS");
+  ctl::Progress f(err, true, std::nullopt);
+  f.set_floor(-7.0);
+  EXPECT_EQ(f.squelch_fields(), ", floor -7.0 dBFS");
   // Before anything arrives there is no ratio.
   ctl::Progress q(err, true, std::nullopt);
   q.set_wire(0, 0, true);

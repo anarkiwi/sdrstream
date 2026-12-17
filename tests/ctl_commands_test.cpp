@@ -105,11 +105,12 @@ protected:
   }
 
   static std::unique_ptr<sdrstreamd::Server>
-  start_server(const fs::path &socket) {
+  start_server(const fs::path &socket,
+               std::chrono::milliseconds status_interval = {}) {
     sdrstreamd::ServerOptions o;
     o.listen = {"127.0.0.1:0"};
     o.unix_sockets = {socket.string()};
-    o.core.status_interval = std::chrono::milliseconds(0);
+    o.core.status_interval = status_interval;
     auto server = std::make_unique<sdrstreamd::Server>(std::move(o));
     server->start();
     return server;
@@ -531,6 +532,56 @@ TEST_F(CtlTest, RxSquelchedAndCompressed) {
   ASSERT_NE(open, std::string::npos) << r.err;
   const double pct = std::stod(r.err.substr(open + 7));
   EXPECT_NEAR(pct, 100.0 * (200000.0 - closed) / 200000.0, 1.0) << r.err;
+}
+
+TEST_F(CtlTest, RxAutoSquelchShowsTheFloor) {
+  // Stream stats, and so the floor, reach rx with the server's status.
+  server_.reset();
+  server_ =
+      start_server(dir_ / "run/sdrstream.sock", std::chrono::milliseconds(100));
+  unix_ = server_->addresses()[1];
+  auto r = ctl({"rx",
+                "-s",
+                unix_,
+                "--driver-args",
+                sim_args(),
+                "--rate",
+                "1M",
+                "--format",
+                "cs16",
+                "--nsamples",
+                "1500000",
+                "--setting",
+                "signal=adsb",
+                "--setting",
+                "adsb_interval_us=2000",
+                "--compress",
+                "zstd",
+                "--squelch-auto",
+                "-o",
+                "-"});
+  ASSERT_EQ(r.status, 0) << r.err;
+  ASSERT_EQ(r.out.size(), 1500000u * 4);
+  // Open while the floor is learnt, then for the frames alone.
+  const auto *s = reinterpret_cast<const int16_t *>(r.out.data());
+  size_t closed = 0, open_early = 0;
+  for (size_t i = 0; i < 1500000; ++i) {
+    const bool shut = s[2 * i] == 0 && s[2 * i + 1] == 0;
+    if (i < 500000) {
+      open_early += !shut;
+    } else {
+      closed += shut;
+    }
+  }
+  EXPECT_GT(open_early, 499000u);
+  EXPECT_GT(closed, 900000u);
+  EXPECT_LT(closed, 990000u);
+  const auto floor = r.err.rfind(", floor ");
+  ASSERT_NE(floor, std::string::npos) << r.err;
+  const double db = std::stod(r.err.substr(floor + 8));
+  EXPECT_GT(db, -50.0) << r.err;
+  EXPECT_LT(db, -35.0) << r.err;
+  EXPECT_NE(r.err.find(" dBFS"), std::string::npos) << r.err;
 }
 
 TEST_F(CtlTest, RxTimedStart) {

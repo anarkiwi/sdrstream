@@ -22,6 +22,10 @@ max-line-length = 88
 # GNU Radio's pybind11 modules are not introspectable statically.
 extension-pkg-allow-list = ["pmt", "gnuradio", "osmosdr"]
 
+[tool.pylint.typecheck]
+# numba has no musl wheels, so the Alpine lint images do not have it.
+ignored-modules = ["numba"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests/grcompat", "tests/rtltcp_interop"]
 pythonpath = ["tests/grcompat", "tools"]

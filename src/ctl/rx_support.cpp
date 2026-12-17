@@ -271,17 +271,24 @@ void Progress::set_squelch(uint64_t open, uint64_t samples) {
   squelch_samples_ = samples;
 }
 
+void Progress::set_floor(double db) { floor_db_ = db; }
+
 std::string Progress::squelch_fields() const {
-  if (!squelch_) {
-    return "";
+  std::string out;
+  char text[48];
+  if (squelch_) {
+    const double pct = squelch_samples_ > 0
+                           ? 100.0 * static_cast<double>(squelch_open_) /
+                                 static_cast<double>(squelch_samples_)
+                           : 0.0;
+    std::snprintf(text, sizeof(text), ", open %.1f%%", pct);
+    out += text;
   }
-  const double pct = squelch_samples_ > 0
-                         ? 100.0 * static_cast<double>(squelch_open_) /
-                               static_cast<double>(squelch_samples_)
-                         : 0.0;
-  char text[32];
-  std::snprintf(text, sizeof(text), ", open %.1f%%", pct);
-  return text;
+  if (floor_db_) {
+    std::snprintf(text, sizeof(text), ", floor %.1f dBFS", *floor_db_);
+    out += text;
+  }
+  return out;
 }
 
 void SquelchMeter::add(uint64_t offset, size_t n,

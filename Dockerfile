@@ -106,6 +106,7 @@ RUN apk add --no-cache \
     py3-pytest \
     py3-pytest-xdist \
     py3-pyzmq \
+    py3-tqdm \
     py3-yaml
 ARG PYSAYME_VERSION=0.9.0
 RUN python3 -m venv --system-site-packages /venv \
@@ -137,6 +138,7 @@ FROM alpine:${ALPINE_VERSION} AS dump1090-deps
 RUN apk add --no-cache \
     black \
     dump1090 \
+    py3-numpy \
     py3-pylint \
     py3-pytest \
     py3-pytest-xdist

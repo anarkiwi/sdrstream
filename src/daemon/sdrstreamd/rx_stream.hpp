@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,17 +27,29 @@ namespace sdrstreamd {
 
 // Throws CommandError INVALID_ARGUMENT unless squelch suits a receive
 // stream on channels: for a non-finite threshold, alpha outside [0, 1],
-// alpha 0 without a positive tau, a negative hold, a ramp too long or a
-// trigger channel not among channels.
+// alpha 0 without a positive tau, a negative hold, a ramp too long, a
+// trigger channel not among channels, an unknown reference, a noise_window
+// outside [0, 10] s, a pre outside [0, 1] s or with a ramp, or a negative
+// or non-finite min_open.
 void check_squelch(const v1::Squelch &squelch,
                    const std::vector<uint32_t> &channels);
 
 // The squelch as applied, checked as check_squelch does: alpha resolved
 // from tau at rate, the sample rate of its reference channel (the trigger
-// channel, else the first). Throws CommandError FAILED_PRECONDITION for a
-// tau without a known rate.
+// channel, else the first), reference ABSOLUTE when unspecified, and a
+// NOISE_FLOOR noise_window defaulted. Throws CommandError
+// FAILED_PRECONDITION for a tau, NOISE_FLOOR, pre or min_open without a
+// known rate.
 v1::Squelch resolve_squelch(const v1::Squelch &squelch,
                             const std::vector<uint32_t> &channels, double rate);
+
+// The library configuration of a checked squelch at rate (the reference
+// channel's, positive for tau, NOISE_FLOOR, pre and min_open): alpha from
+// tau when alpha is 0, seconds as items (a positive time at least one),
+// and the noise floor estimate in blocks of about 50 us (at least 16
+// items) covering noise_window (default 0.5 s).
+sdrstream::dsp::SquelchConfig squelch_config(const v1::Squelch &squelch,
+                                             double rate);
 
 // A receive data stream: the chunks of one radio's reader for a subset of
 // its channels, converted to the wire format and sent over ZeroMQ PUB or
@@ -53,7 +66,10 @@ v1::Squelch resolve_squelch(const v1::Squelch &squelch,
 //
 // With a squelch, the sender thread gates each chunk's channels in the wire
 // format before they are interleaved or compressed, tagging squelch_sob and
-// squelch_eob on every endpoint. Its filter gain (from tau) and hold follow
+// squelch_eob on every endpoint. With pre, the last pre items are held,
+// with their tags, until the items after them decide their gain, or until
+// the stream stops or is idle; each item is still sent once at its offset.
+// Its filter gain (from tau), hold, pre, min_open and noise window follow
 // the reference channel's rate. Starting the stream resets it to muted; a
 // squelch_eob goes on the first item after the start if a squelch_sob was
 // sent without one. Dropped chunks leave its state as it was.
@@ -97,7 +113,16 @@ private:
     std::vector<RxTag> extra;
     bool restart = false; // the first item since the stream started
   };
-  // Items for the endpoints, held until items_per_message are ready.
+  // A chunk's items in the wire format, one buffer per stream channel, and
+  // its tags; offsets count the radio's items.
+  struct Raw {
+    uint64_t offset = 0;
+    size_t n = 0;
+    std::vector<std::string> channels;
+    std::vector<RxTag> tags;
+  };
+  // Items for the endpoints, held until items_per_message are ready or the
+  // stream is idle.
   struct Out {
     uint64_t offset = 0;
     size_t n = 0;
@@ -107,11 +132,14 @@ private:
 
   void loop();
   void process(const Item &item);
-  Out convert(const Item &item);
-  // Gate the chunk's channels (in the wire format) in place, appending
-  // squelch tags.
-  void gate(const Item &item, std::vector<std::string> &channels,
-            std::vector<RxTag> &tags);
+  Raw convert(const Item &item) const;
+  // Interleaved or not, with each endpoint's tags.
+  Out emit(Raw raw) const;
+  // Run the squelch over the chunk's items (restarting it first on the
+  // first chunk after a start, with a squelch_eob there if one is owed).
+  void analyse(const Item &item, Raw &raw);
+  // Gate and emit the pending items whose gains are final; with flush, all.
+  void release(bool flush);
   void set_squelch_rate(double rate);
   void append(Out out);
   // False if the stream is closing; what was held is discarded.
@@ -136,6 +164,8 @@ private:
   uint32_t squelch_ref_ = 0;
   double squelch_rate_ = 0;
   bool squelch_tagged_open_ = false;
+  // Analysed, not yet gated: the last pre items.
+  std::deque<Raw> pending_;
 
   mutable std::mutex m_;
   std::condition_variable cv_;
@@ -159,6 +189,8 @@ private:
   std::atomic<uint64_t> dropped_{0};
   std::atomic<uint64_t> squelch_passed_{0};
   std::atomic<uint64_t> squelch_opens_{0};
+  std::atomic<double> squelch_floor_db_{
+      std::numeric_limits<double>::quiet_NaN()};
   mutable std::mutex rate_m_;
   int64_t window_start_ns_ = 0;
   uint64_t window_items_ = 0;

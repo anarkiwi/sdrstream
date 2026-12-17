@@ -498,13 +498,23 @@ TEST(StreamReader, Compressed) {
   feed.send(codec, 1800, {tag(1802, wire::RX_EOB, B(true))},
             cf32_items(1800, 3));
   Bufs out(1, 1000, 8);
+  // A read returns what has arrived, so the messages may take several.
   ReadResult r = reader.recv(out.ptrs, 1000, 2s);
-  EXPECT_EQ(r.n, 803u);
   EXPECT_EQ(r.offset, 1000u);
   EXPECT_TRUE(r.timed);
   EXPECT_EQ(r.time_ns, 5500000000);
+  size_t n = r.n;
+  auto markers = r.markers;
+  while (!r.eob && r.error.empty() && n < 1000) {
+    std::vector<void *> rest{out.data[0].data() + n * 8};
+    r = reader.recv(rest, 1000 - n, 2s);
+    EXPECT_EQ(r.offset, 1000u + n);
+    n += r.n;
+    markers.insert(markers.end(), r.markers.begin(), r.markers.end());
+  }
+  EXPECT_EQ(n, 803u);
   EXPECT_TRUE(r.eob);
-  EXPECT_EQ(r.markers, std::vector<uint64_t>{3});
+  EXPECT_EQ(markers, std::vector<uint64_t>{3});
   EXPECT_EQ(out.as<cf>(0)[799], cf(0, 0));
   EXPECT_EQ(out.as<cf>(0)[802], cf(1802, 0));
   const std::vector<Tag> first = {

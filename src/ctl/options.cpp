@@ -103,9 +103,16 @@ v1::Compression parse_compression(const std::string &text) {
 
 void add_squelch_options(CLI::App *cmd, SquelchOptions &o) {
   cmd->add_option("--squelch", o.threshold,
-                  "Power squelch threshold, dBFS (e.g. --squelch=-40): "
+                  "Power squelch threshold, dBFS (e.g. --squelch=-40), or dB "
+                  "above the noise floor with --squelch-reference noise: "
                   "closed samples are sent as zero, as GNU Radio's "
                   "pwr_squelch_cc");
+  cmd->add_option("--squelch-auto", o.preset,
+                  "Squelch preset, adsb (the default): a threshold above the "
+                  "noise floor and timing that passes whole Mode S frames; "
+                  "other --squelch flags override it")
+      ->expected(0, 1)
+      ->default_str("adsb");
   cmd->add_option("--squelch-alpha", o.alpha,
                   "Squelch power filter gain in (0, 1] (default 1e-4)");
   cmd->add_option("--squelch-tau", o.tau,
@@ -120,13 +127,41 @@ void add_squelch_options(CLI::App *cmd, SquelchOptions &o) {
   cmd->add_option("--squelch-channel", o.channel,
                   "Channel whose power opens the squelch (default the "
                   "loudest)");
+  cmd->add_option("--squelch-reference", o.reference,
+                  "absolute (--squelch is dBFS, the default) or noise "
+                  "(--squelch is dB above the estimated noise floor)");
+  cmd->add_option("--squelch-pre", o.pre,
+                  "Seconds the squelch opens ahead of where it triggers");
+  cmd->add_option("--squelch-min-open", o.min_open,
+                  "Seconds the squelch stays open at least once triggered");
+  cmd->add_option("--squelch-noise-window", o.noise_window,
+                  "Seconds of history for the noise floor estimate "
+                  "(default 0.5)");
+}
+
+v1::Squelch squelch_preset(const std::string &name) {
+  if (lower(name) != "adsb") {
+    throw UsageError("unknown squelch preset '" + name + "' (adsb)");
+  }
+  // The threshold is the lowest that opens on a negligible fraction of
+  // noise alone (docs/design.md#squelch).
+  v1::Squelch s;
+  s.set_reference(v1::Squelch::NOISE_FLOOR);
+  s.set_threshold_db(7.0);
+  s.set_tau(1e-6);
+  s.set_pre(10e-6);
+  s.set_hold(8e-6);
+  s.set_min_open(125e-6);
+  s.set_tags(true);
+  return s;
 }
 
 std::optional<v1::Squelch> parse_squelch(const SquelchOptions &o) {
-  if (o.threshold.empty()) {
+  if (o.threshold.empty() && o.preset.empty()) {
     if (!o.alpha.empty() || !o.tau.empty() || o.ramp != 0 || !o.hold.empty() ||
-        !o.channel.empty()) {
-      throw UsageError("--squelch-* options need --squelch");
+        !o.channel.empty() || !o.reference.empty() || !o.pre.empty() ||
+        !o.min_open.empty() || !o.noise_window.empty()) {
+      throw UsageError("--squelch-* options need --squelch or --squelch-auto");
     }
     return std::nullopt;
   }
@@ -134,15 +169,42 @@ std::optional<v1::Squelch> parse_squelch(const SquelchOptions &o) {
     throw UsageError("--squelch-alpha and --squelch-tau are exclusive");
   }
   v1::Squelch s;
-  s.set_threshold_db(parse_number(o.threshold));
+  if (!o.preset.empty()) {
+    s = squelch_preset(o.preset);
+  } else {
+    s.set_alpha(1e-4);
+  }
+  if (!o.threshold.empty()) {
+    s.set_threshold_db(parse_number(o.threshold));
+  }
   if (!o.tau.empty()) {
     s.set_tau(parse_number(o.tau));
-  } else {
-    s.set_alpha(o.alpha.empty() ? 1e-4 : parse_number(o.alpha));
+    s.set_alpha(0);
+  } else if (!o.alpha.empty()) {
+    s.set_alpha(parse_number(o.alpha));
+    s.set_tau(0);
   }
-  s.set_ramp(o.ramp);
-  if (!o.hold.empty()) {
-    s.set_hold(parse_number(o.hold));
+  if (o.ramp != 0) {
+    s.set_ramp(o.ramp);
+  }
+  const auto seconds = [](const std::string &text, auto set) {
+    if (!text.empty()) {
+      set(parse_number(text));
+    }
+  };
+  seconds(o.hold, [&](double v) { s.set_hold(v); });
+  seconds(o.pre, [&](double v) { s.set_pre(v); });
+  seconds(o.min_open, [&](double v) { s.set_min_open(v); });
+  seconds(o.noise_window, [&](double v) { s.set_noise_window(v); });
+  if (!o.reference.empty()) {
+    const auto r = lower(o.reference);
+    if (r == "absolute") {
+      s.set_reference(v1::Squelch::ABSOLUTE);
+    } else if (r == "noise") {
+      s.set_reference(v1::Squelch::NOISE_FLOOR);
+    } else {
+      throw UsageError("--squelch-reference is absolute or noise");
+    }
   }
   s.set_tags(o.tags);
   if (!o.channel.empty()) {
