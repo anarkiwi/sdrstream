@@ -10,6 +10,7 @@
 #include <map>
 
 using namespace sdrstream::test;
+using namespace std::chrono_literals;
 namespace sim = sdrstream::sim;
 namespace wire = sdrstream::wire;
 using sdrstreamd::SessionPtr;
@@ -209,6 +210,108 @@ TEST_F(RxTest, EveryWireFormatAndSeveralStreamsOnOneChannel) {
   for (size_t i = 0; i < m.n; ++i) {
     EXPECT_LT(std::abs(wire_sample(v1::CU8, m.items, i)), 0.53);
   }
+}
+
+v1::Compression zstd_compression(int level = 0) {
+  v1::Compression c;
+  c.set_codec(v1::Compression::ZSTD);
+  c.set_level(level);
+  return c;
+}
+
+TEST_F(RxTest, CompressedStreamCarriesTheSameSamplesAndTags) {
+  open("rx_mode: MANUAL, " + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CS16, zmq: {socket: PUSH, tags: true}");
+  EXPECT_EQ(plain.compression().codec(), v1::Compression::NONE);
+  const auto packed = create("packed", "wire_format: CS16, zmq: {socket: "
+                                       "PUSH, tags: true, compression: "
+                                       "{codec: ZSTD}}");
+  EXPECT_EQ(packed.compression().codec(), v1::Compression::ZSTD);
+  EXPECT_EQ(packed.compression().level(), wire::ZSTD_DEFAULT_LEVEL);
+  EXPECT_EQ(packed.item_size(), plain.item_size());
+  const auto untagged =
+      create("untagged", "wire_format: CU8, zmq: {socket: PUSH, compression: "
+                         "{codec: ZSTD, level: 5}}");
+  EXPECT_EQ(untagged.compression().level(), 5);
+  RxCollector a(plain.endpoints(0), 4);
+  RxCollector b(packed.endpoints(0), 4, true, ZMQ_PULL, zstd_compression());
+  RxCollector u(untagged.endpoints(0), 2, false, ZMQ_PULL, zstd_compression());
+  for (const auto *id : {"plain", "packed", "untagged"}) {
+    start(id);
+  }
+  ASSERT_TRUE(call("tags: [{key: first, value: {u: 7}}]\n"
+                   "stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                   "num_samples: 20000}")
+                  .has_ok());
+  for (auto *rx : {&a, &b, &u}) {
+    ASSERT_TRUE(rx->wait_items(20000));
+  }
+  // A marker after the burst goes out in a message without items.
+  const auto bar = call("barrier: {radio_id: r, mark_streams: true}");
+  ASSERT_TRUE(bar.has_barrier()) << bar.DebugString();
+  ASSERT_TRUE(a.wait_tag("sdrstream_marker"));
+  ASSERT_TRUE(b.wait_tag("sdrstream_marker"));
+  ASSERT_TRUE(b.wait([](const auto &msgs) { return msgs.back().n == 0; }));
+
+  const auto da = a.contiguous(0, 20000);
+  const auto db = b.contiguous(0, 20000);
+  ASSERT_TRUE(da && db);
+  EXPECT_TRUE(*da == *db);
+  const auto times = b.tags("rx_time");
+  ASSERT_EQ(times.size(), 1u);
+  EXPECT_EQ(mismatches(*db, v1::CS16, 20000, tone(0, index_of(times[0]))), 0u);
+  const auto ta = a.tags();
+  const auto tb = b.tags();
+  ASSERT_EQ(ta.size(), tb.size());
+  for (size_t i = 0; i < ta.size(); ++i) {
+    EXPECT_EQ(ta[i].offset, tb[i].offset);
+    EXPECT_EQ(ta[i].key, tb[i].key);
+    EXPECT_EQ(ta[i].value.DebugString(), tb[i].value.DebugString());
+  }
+  EXPECT_EQ(b.tags("first").size(), 1u);
+  EXPECT_EQ(b.tags("sdrstream_marker").front().value.u(),
+            bar.barrier().marker_id());
+  const auto du = u.contiguous(0, 20000);
+  ASSERT_TRUE(du);
+  EXPECT_EQ(mismatches(*du, v1::CU8, 20000, tone(0, index_of(times[0]))), 0u);
+
+  // The counts follow each send, so may lag what the reader has.
+  std::map<std::string, v1::StreamStats> stats;
+  const auto read_stats = [&] {
+    const auto status = core_->status();
+    for (const auto &st : status.streams()) {
+      stats[st.stream_id()] = st.stats();
+    }
+    return stats["plain"].wire_bytes() == a.wire_bytes() &&
+           stats["packed"].wire_bytes() == b.wire_bytes();
+  };
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!read_stats() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  // Uncompressed, the wire carries the items and the tag headers.
+  EXPECT_EQ(stats["plain"].bytes(), 20000u * 4);
+  EXPECT_GT(stats["plain"].wire_bytes(), stats["plain"].bytes());
+  EXPECT_EQ(stats["plain"].wire_bytes(), a.wire_bytes());
+  EXPECT_EQ(stats["packed"].bytes(), stats["plain"].bytes());
+  EXPECT_LT(stats["packed"].wire_bytes(), stats["packed"].bytes());
+  EXPECT_EQ(stats["packed"].wire_bytes(), b.wire_bytes());
+  EXPECT_EQ(stats["untagged"].bytes(), 20000u * 2);
+  EXPECT_LT(stats["untagged"].wire_bytes(), stats["untagged"].bytes());
+}
+
+TEST_F(RxTest, InvalidCompressionIsRejected) {
+  open();
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, zmq: "
+                  "{compression: {codec: ZSTD, level: 1000}}}"),
+            v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, zmq: "
+                  "{compression: {level: 3}}}"),
+            v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(core_->status().streams_size(), 0);
+  const auto rtl = create("rtl", "rtltcp: {listen: '127.0.0.1:0'}");
+  EXPECT_FALSE(rtl.has_compression());
 }
 
 TEST_F(RxTest, DeviceTimedTuneTagsTheSampleWhereItTookEffect) {

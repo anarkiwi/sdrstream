@@ -39,6 +39,11 @@ RxStream::RxStream(const v1::StreamCreate &cfg, std::vector<uint32_t> channels,
                        : cfg.wire_format()),
       base_(base_offset), interleaved_(cfg.layout() == v1::INTERLEAVED),
       per_message_(cfg.zmq().items_per_message()) {
+  try {
+    codec_ = wire::Codec(cfg.zmq().compression());
+  } catch (const std::invalid_argument &e) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT, e.what());
+  }
   const auto &z = cfg.zmq();
   int type = ZMQ_PUB;
   switch (z.socket()) {
@@ -273,7 +278,7 @@ RxStream::Out RxStream::convert(const Item &item) const {
   return out;
 }
 
-bool RxStream::send_one(size_t endpoint, const std::string &msg) {
+bool RxStream::send_one(size_t endpoint, std::string_view msg) {
   auto &s = *sockets_[endpoint];
   for (;;) {
     try {
@@ -293,6 +298,7 @@ bool RxStream::send_one(size_t endpoint, const std::string &msg) {
 bool RxStream::send(Out &out, size_t n) {
   const size_t item = item_size();
   uint64_t sent_bytes = 0;
+  uint64_t sent_wire = 0;
   for (size_t e = 0; e < sockets_.size(); ++e) {
     std::vector<wire::Tag> tags;
     auto &held = out.tags[e];
@@ -308,16 +314,19 @@ bool RxStream::send(Out &out, size_t n) {
     const auto msg =
         wire::encode_message(out.offset, tags, items, cfg_.zmq().tags());
     out.bytes[e].erase(0, n * item);
-    if (!send_one(e, msg)) {
+    const auto frame = codec_.compress(msg);
+    if (!send_one(e, frame)) {
       out = Out{};
       return false;
     }
     sent_bytes += items.size();
+    sent_wire += frame.size();
   }
   out.offset += n;
   out.n -= n;
   items_ += n;
   bytes_ += sent_bytes;
+  wire_bytes_ += sent_wire;
   std::lock_guard lock(rate_m_);
   const auto now = host_now_ns();
   const auto total = items_.load();
@@ -390,6 +399,7 @@ v1::StreamStats RxStream::stats() const {
   s.set_stream_id(id_);
   s.set_items(items_);
   s.set_bytes(bytes_);
+  s.set_wire_bytes(wire_bytes_);
   s.set_overflows(overflows_);
   s.set_dropped_messages(dropped_);
   std::lock_guard lock(rate_m_);

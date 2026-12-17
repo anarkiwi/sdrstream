@@ -1,5 +1,6 @@
 #pragma once
 
+#include "sdrstream/wire/wire.hpp"
 #include "sdrstreamd/data_stream.hpp"
 #include "sdrstreamd/rx_path.hpp"
 #include "sdrstreamd/socket_access.hpp"
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -59,6 +61,8 @@ public:
   const std::vector<uint32_t> &channels() const override { return channels_; }
   uint32_t item_size() const override;
   v1::SampleFormat wire_format() const { return wire_format_; }
+  // As applied, level resolved.
+  const v1::Compression &compression() const { return codec_.compression(); }
   v1::StreamStats stats() const override;
 
 private:
@@ -80,7 +84,7 @@ private:
   void append(Out out);
   // False if the stream is closing; what was held is discarded.
   bool send(Out &out, size_t n);
-  bool send_one(size_t endpoint, const std::string &msg);
+  bool send_one(size_t endpoint, std::string_view msg);
   bool wanted(const RxTag &t, size_t endpoint) const;
 
   const std::string id_;
@@ -92,6 +96,8 @@ private:
   const size_t per_message_;
   std::vector<std::unique_ptr<zmq::socket_t>> sockets_;
   std::vector<std::string> endpoints_;
+  // Used by the sender thread only.
+  sdrstream::wire::Codec codec_;
 
   mutable std::mutex m_;
   std::condition_variable cv_;
@@ -109,6 +115,7 @@ private:
   Out held_;
   std::atomic<uint64_t> items_{0};
   std::atomic<uint64_t> bytes_{0};
+  std::atomic<uint64_t> wire_bytes_{0};
   std::atomic<uint64_t> overflows_{0};
   std::atomic<uint64_t> dropped_{0};
   mutable std::mutex rate_m_;
