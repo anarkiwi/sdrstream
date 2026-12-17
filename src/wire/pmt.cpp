@@ -138,6 +138,7 @@ void put_value(std::string &out, const v1::Value &value, int depth) {
     out.push_back(static_cast<char>(PST_NULL));
     return;
   }
+  case v1::Value::kNil:
   case v1::Value::V_NOT_SET:
     out.push_back(static_cast<char>(PST_NULL));
     return;
@@ -362,6 +363,7 @@ v1::Value to_value(const Pmt &p) {
   v1::Value v;
   switch (p.kind) {
   case Pmt::NIL:
+    v.mutable_nil();
     break;
   case Pmt::BOOL:
     v.set_b(p.b);

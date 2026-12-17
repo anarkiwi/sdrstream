@@ -337,15 +337,18 @@ json to_json(const v1::Value &v) {
     }
     return {{"type", "dict"}, {"value", items}};
   }
-  default:
-    return {{"type", "null"}};
+  case v1::Value::kNil:
+  case v1::Value::V_NOT_SET:
+    break;
   }
+  return {{"type", "null"}};
 }
 
 v1::Value from_json(const json &j) {
   v1::Value v;
   const std::string type = j.at("type").get<std::string>();
   if (type == "null") {
+    v.mutable_nil();
     return v;
   }
   const json &x = j.at("value");

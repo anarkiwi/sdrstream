@@ -20,6 +20,7 @@ using wire::C;
 using wire::D;
 using wire::dict;
 using wire::I;
+using wire::Nil;
 using wire::Raw;
 using wire::S;
 using wire::tuple;
@@ -221,9 +222,10 @@ TEST(Json, RoundTrip) {
   for (const auto &v :
        {B(true), I(-3), U(18446744073709551615ull), D(0.25), S("x"),
         Raw(std::string("\x00\xff", 2)), C(1, -2), tuple({I(1), tuple({})}),
-        dict({{"a", S("b")}, {"n", v1::Value()}}), v1::Value()}) {
+        dict({{"a", S("b")}, {"n", Nil()}}), Nil()}) {
     EXPECT_PRED2(wire::same, from_json(to_json(v)), v) << to_json(v).dump();
   }
+  EXPECT_EQ(to_json(v1::Value()), to_json(Nil()));
   EXPECT_THROW(from_json(json::parse(R"({"type":"f32","value":1})")),
                std::invalid_argument);
   EXPECT_THROW(from_json(json::parse(R"({"type":"raw","value":"abc"})")),

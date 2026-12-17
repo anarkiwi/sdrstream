@@ -129,6 +129,9 @@ inline constexpr std::string_view TX_TIME = "tx_time";
 inline constexpr std::string_view TX_SOB = "tx_sob";
 inline constexpr std::string_view TX_EOB = "tx_eob";
 inline constexpr std::string_view MARKER = "sdrstream_marker";
+// GNU Radio pwr_squelch_cc's tags, valued PMT_NIL.
+inline constexpr std::string_view SQUELCH_SOB = "squelch_sob";
+inline constexpr std::string_view SQUELCH_EOB = "squelch_eob";
 
 // rx_time / tx_time as GNU Radio's UHD blocks write them: a tuple of
 // (uint64 whole seconds, double fractional seconds).

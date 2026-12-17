@@ -35,8 +35,11 @@ message Value {
     Complex c = 7;
     ValueList tuple = 8;
     ValueMap dict = 9;
+    Nil nil = 10; // PMT_NIL
   }
 }
+
+message Nil {}
 
 message Complex {
   double re = 1;
