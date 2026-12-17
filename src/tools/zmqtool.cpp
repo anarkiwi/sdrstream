@@ -87,6 +87,7 @@ struct PubOptions {
   bool connect = false;
   int wait_ms = 0;
   int linger_ms = 5000;
+  std::string compress = "none";
 };
 
 struct SubOptions {
@@ -101,6 +102,7 @@ struct SubOptions {
   int timeout_ms = 5000;
   size_t first = 4;
   std::string output;
+  std::string compress = "none";
 };
 
 std::vector<wire::Tag> parse_tags(const std::vector<std::string> &specs) {
@@ -161,11 +163,12 @@ int pub(const PubOptions &o, std::ostream &err) {
     zmq::message_t sub;
     (void)sock.recv(sub);
   }
+  wire::Codec codec(wire::parse_compression(o.compress));
   Progress progress(err, "pub");
   auto send = [&](uint64_t offset, const std::vector<wire::Tag> &t,
                   std::string_view items) {
-    std::string m = wire::encode_message(offset, t, items, o.tags);
-    if (!sock.send(zmq::buffer(m))) {
+    const std::string m = wire::encode_message(offset, t, items, o.tags);
+    if (!sock.send(zmq::buffer(codec.compress(m)))) {
       throw std::runtime_error("send timed out");
     }
     progress.add(items.size() / wire::sample_size(format));
@@ -218,6 +221,7 @@ int sub(const SubOptions &o, std::ostream &out, std::ostream &err) {
       throw std::runtime_error("cannot write " + o.output);
     }
   }
+  wire::Codec codec(wire::parse_compression(o.compress));
   Progress progress(err, "sub");
   auto done = [&] {
     return (o.count > 0 && progress.messages() >= o.count) ||
@@ -232,7 +236,8 @@ int sub(const SubOptions &o, std::ostream &out, std::ostream &err) {
     zmq::message_t msg;
     (void)sock.recv(msg);
     wire::Message m = wire::decode_message(
-        std::string_view(static_cast<const char *>(msg.data()), msg.size()),
+        codec.decompress(std::string_view(static_cast<const char *>(msg.data()),
+                                          msg.size())),
         o.tags);
     if (m.items.size() % item_size != 0) {
       throw std::invalid_argument("message is not whole items");
@@ -439,6 +444,8 @@ int run(int argc, const char *const *argv, std::ostream &out,
                 "wait for a subscriber (pub) or peer (push) before sending");
   p->add_option("--linger-ms", po.linger_ms,
                 "time to deliver queued messages at exit");
+  p->add_option("--compress", po.compress,
+                "none, zstd or zstd:LEVEL: each message as a zstd frame");
   SubOptions so;
   auto *s = app.add_subcommand("sub", "print one JSON object per message");
   s->add_option("endpoint", so.endpoint, "zmq endpoint")->required();
@@ -453,6 +460,8 @@ int run(int argc, const char *const *argv, std::ostream &out,
                 "give up after this long without a message");
   s->add_option("--first", so.first, "samples to print from each message");
   s->add_option("--output", so.output, "write the received samples here");
+  s->add_option("--compress", so.compress,
+                "none, zstd or zstd:LEVEL: messages are zstd frames");
   try {
     app.parse(argc, argv);
   } catch (const CLI::ParseError &e) {

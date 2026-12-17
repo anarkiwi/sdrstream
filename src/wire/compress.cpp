@@ -59,6 +59,43 @@ bool compressed(const v1::Compression &compression) {
   return compression.codec() == v1::Compression::ZSTD;
 }
 
+v1::Compression parse_compression(std::string_view spec) {
+  v1::Compression c;
+  const auto colon = spec.find(':');
+  const auto name = spec.substr(0, colon);
+  if (name == "none" && colon == std::string_view::npos) {
+    c.set_codec(v1::Compression::NONE);
+  } else if (name == "zstd") {
+    c.set_codec(v1::Compression::ZSTD);
+    if (colon != std::string_view::npos) {
+      const std::string level(spec.substr(colon + 1));
+      size_t used = 0;
+      int value = 0;
+      try {
+        value = std::stoi(level, &used);
+      } catch (const std::logic_error &) {
+        used = std::string::npos;
+      }
+      if (used != level.size() || value == 0) {
+        throw std::invalid_argument("zstd level is a non-zero integer: " +
+                                    level);
+      }
+      c.set_level(value);
+    }
+  } else {
+    throw std::invalid_argument("compression is none, zstd or zstd:LEVEL: " +
+                                std::string(spec));
+  }
+  return resolve_compression(c);
+}
+
+std::string compression_name(const v1::Compression &compression) {
+  if (!compressed(compression)) {
+    return "none";
+  }
+  return "zstd:" + std::to_string(compression.level());
+}
+
 struct Codec::Impl {
   v1::Compression compression;
   std::unique_ptr<ZSTD_CCtx, CCtxFree> cctx;

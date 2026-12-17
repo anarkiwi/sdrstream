@@ -58,6 +58,10 @@ inline constexpr size_t MAX_DECOMPRESSED_SIZE = size_t{1} << 28;
 v1::Compression resolve_compression(const v1::Compression &compression);
 // Whether a Compression compresses (ZSTD).
 bool compressed(const v1::Compression &compression);
+// From none, zstd or zstd:LEVEL, resolved. Throws std::invalid_argument.
+v1::Compression parse_compression(std::string_view spec);
+// As parse_compression takes it: none or zstd:LEVEL.
+std::string compression_name(const v1::Compression &compression);
 
 // Compresses each message into one self-contained zstd frame, with its
 // content size in the frame header, and decompresses such frames. Frames

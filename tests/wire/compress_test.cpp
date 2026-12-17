@@ -76,6 +76,21 @@ TEST(Compression, Resolve) {
   EXPECT_THROW(Codec{unknown}, std::invalid_argument);
 }
 
+TEST(Compression, Parse) {
+  EXPECT_EQ(parse_compression("none").codec(), v1::Compression::NONE);
+  EXPECT_EQ(parse_compression("zstd").level(), ZSTD_DEFAULT_LEVEL);
+  EXPECT_EQ(parse_compression("zstd:9").level(), 9);
+  EXPECT_EQ(parse_compression("zstd:-3").level(), -3);
+  for (const char *bad : {"", "gzip", "none:1", "zstd:", "zstd:x", "zstd:3x",
+                          "zstd:0", "zstd:99999999999", "zstd:1000"}) {
+    EXPECT_THROW(parse_compression(bad), std::invalid_argument) << bad;
+  }
+  EXPECT_EQ(compression_name(parse_compression("none")), "none");
+  EXPECT_EQ(compression_name({}), "none");
+  EXPECT_EQ(compression_name(parse_compression("zstd")), "zstd:1");
+  EXPECT_EQ(compression_name(parse_compression("zstd:-3")), "zstd:-3");
+}
+
 TEST(Compression, NonePassesThrough) {
   Codec codec;
   EXPECT_FALSE(codec.enabled());
