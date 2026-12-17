@@ -335,6 +335,18 @@ message ZmqTransport {
   bool tags = 4;
   uint32 hwm = 5;
   uint32 items_per_message = 6; // 0: one driver read per message
+  // RX: each message as one independent frame; TX streams take none.
+  Compression compression = 7;
+}
+
+message Compression {
+  enum Codec {
+    CODEC_UNSPECIFIED = 0; // NONE
+    NONE = 1;
+    ZSTD = 2;
+  }
+  Codec codec = 1;
+  int32 level = 2; // 0: the codec default (zstd 1)
 }
 
 message RtlTcpTransport {
@@ -362,6 +374,7 @@ message StreamCreateReply {
   repeated string endpoints = 1; // as bound, ports resolved
   uint32 max_packet_samples = 2;
   uint32 item_size = 3; // bytes per item on the wire
+  Compression compression = 4; // as applied, level resolved
 }
 
 message StreamStart { string stream_id = 1; }
@@ -559,6 +572,7 @@ message StreamStats {
   uint32 clients = 8;
   uint64 late = 9;   // TX: bursts the device reported late and dropped
   uint64 bursts = 10; // TX: bursts the device acknowledged as sent
+  uint64 wire_bytes = 11; // RX ZeroMQ: bytes sent, after compression
 }
 
 message Notice {
