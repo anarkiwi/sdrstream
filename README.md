@@ -7,7 +7,8 @@ session per client that carries ordered, optionally device-timed commands and
 unsolicited events. Samples move over ZeroMQ, compatible with GNU Radio's
 ZeroMQ blocks and tags or zstd-compressed per message, or rtl_tcp. A
 receive stream can be gated by a power squelch equivalent to GNU Radio's
-`pwr_squelch_cc`, with its tags.
+`pwr_squelch_cc`, with its tags, optionally relative to an estimated noise
+floor and opening ahead of what triggers it.
 `sdrstreamctl` is the command line client, with built-in recording and
 transmitting to and from SigMF.
 
@@ -89,10 +90,11 @@ sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 \
 sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 --compress zstd \
     --data tcp://radio-host:5600 -o - -q | dump1090 --ifile - --iformat UC8
 
-# only what the squelch passes (ADS-B frames), zero between, compressed
+# only whole ADS-B frames, zero between, compressed: a squelch 7 dB above
+# the estimated noise floor, opening ahead of each frame
 sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cu8 --compress zstd \
-    --squelch=-25 --squelch-tau 1u --squelch-hold 5u \
-    --data tcp://radio-host:5600 -o - -q | dump1090 --ifile - --iformat UC8
+    --squelch-auto --data tcp://radio-host:5600 -o - -q \
+  | dump1090 --ifile - --iformat UC8
 
 # 10 s to capture.sigmf-data / capture.sigmf-meta, starting 2 s ahead
 sdrstreamctl -s radio-host:50051 rx -c adsb.yaml --format cs16 \
