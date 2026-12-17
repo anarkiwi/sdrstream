@@ -183,6 +183,34 @@ TEST_F(SimDeviceTest, FrequencyIsQuantisedAndSplit) {
   EXPECT_THROW(dev->setFrequency(SOAPY_SDR_RX, 2, 1e9), std::out_of_range);
 }
 
+TEST_F(SimDeviceTest, EmulatesAnotherDriversIdentityAndRanges) {
+  EXPECT_EQ(dev->getHardwareInfo().count("manufacturer"), 0U);
+  auto *rtl = make("serial=v4,driver_key=RTLSDR,hardware_key=R828D,"
+                   "manufacturer=RTLSDRBlog,product=Blog V4,"
+                   "freq_range=24e6:1764e6,tune_range=0:1766e6");
+  EXPECT_EQ(rtl->getDriverKey(), "RTLSDR");
+  EXPECT_EQ(rtl->getHardwareKey(), "R828D");
+  const auto info = rtl->getHardwareInfo();
+  EXPECT_EQ(info.at("manufacturer"), "RTLSDRBlog");
+  EXPECT_EQ(info.at("product"), "Blog V4");
+  const auto range = rtl->getFrequencyRange(SOAPY_SDR_RX, 0);
+  ASSERT_EQ(range.size(), 1U);
+  EXPECT_EQ(range[0].minimum(), 24e6);
+  EXPECT_EQ(range[0].maximum(), 1764e6);
+  rtl->setFrequency(SOAPY_SDR_RX, 0, 7.1e6);
+  EXPECT_EQ(rtl->getFrequency(SOAPY_SDR_RX, 0), 7.1e6);
+  rtl->setFrequency(SOAPY_SDR_RX, 0, "RF", 2e9);
+  EXPECT_EQ(rtl->getFrequency(SOAPY_SDR_RX, 0, "RF"), 1766e6);
+  SoapySDR::Device::unmake(rtl);
+
+  auto *narrow = make("serial=narrow,freq_range=50e6:60e6");
+  narrow->setFrequency(SOAPY_SDR_RX, 0, 1e6);
+  EXPECT_EQ(narrow->getFrequency(SOAPY_SDR_RX, 0, "RF"), 50e6);
+  SoapySDR::Device::unmake(narrow);
+  EXPECT_THROW(make("serial=bad,freq_range=24e6"), std::exception);
+  EXPECT_THROW(make("serial=bad,tune_range=2e6:1e6"), std::exception);
+}
+
 TEST_F(SimDeviceTest, RateBandwidthAndClocks) {
   dev->setSampleRate(SOAPY_SDR_RX, 0, 1234567);
   EXPECT_EQ(dev->getSampleRate(SOAPY_SDR_RX, 0), 1235000);
@@ -642,11 +670,15 @@ protected:
 };
 
 TEST_F(SimTxTest, BurstIsCapturedAndAcknowledged) {
+  // A buffer longer than the lead lets every write complete before the burst
+  // starts, so neither a slow host nor the write timeout affects it.
+  const long long lead = 2000000000LL;
+  dev->writeSetting("tx_buffer",
+                    std::to_string(static_cast<long long>(4 * kRate)));
   auto *s = tx();
   dev->activateStream(s);
   const auto data = ramp(3 * kMtu + 10, 0);
-  // Start far enough ahead that a slow host cannot starve the burst.
-  const long long start = dev->getHardwareTime() + 200000000LL;
+  const long long start = dev->getHardwareTime() + lead;
   size_t sent = 0;
   while (sent < data.size() / 2) {
     const void *buf = data.data() + 2 * sent;

@@ -165,6 +165,10 @@ RUN black --check tests/dump1090 \
 FROM alpine:${ALPINE_VERSION} AS sdrstream
 COPY --from=build /out/server.deps /tmp/deps
 RUN apk add --no-cache python3 py3-requests $(cat /tmp/deps) && rm /tmp/deps
+ARG LIBRTLSDR_MIN=2.0.2
+RUN v=$(apk info -e -v librtlsdr | sed 's/^librtlsdr-//; s/-r[0-9]*$//') \
+    && [ -n "$v" ] && [ "$(apk version -t "$v" "${LIBRTLSDR_MIN}")" != "<" ] \
+    || { echo "librtlsdr ${v:-missing}: RTL-SDR Blog V4 support needs librtlsdr >= ${LIBRTLSDR_MIN}" >&2; exit 1; }
 COPY --from=build /out/server/ /
 RUN mkdir -p /run/sdrstream /vendor
 ENV SDRSTREAM_VENDOR=/vendor

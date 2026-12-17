@@ -66,6 +66,8 @@ TEST(SoapyFormats, NamesAndTraits) {
   EXPECT_TRUE(sdrstreamd::soapy_driver_traits("uhd").timed_commands);
   EXPECT_TRUE(sdrstreamd::soapy_driver_traits("sdrstream_sim").device_barrier);
   EXPECT_FALSE(sdrstreamd::soapy_driver_traits("rtlsdr").chained_bursts);
+  EXPECT_FALSE(sdrstreamd::soapy_driver_traits("rtlsdr").hardware_time);
+  EXPECT_TRUE(sdrstreamd::soapy_driver_traits("bladerf").hardware_time);
   EXPECT_EQ(sdrstreamd::soapy_module("driver=uhd,type=b200", "b200"), "uhd");
   EXPECT_EQ(sdrstreamd::soapy_module("type=b200", "b200"), "b200");
   EXPECT_EQ(sdrstreamd::soapy_module("driver=,serial=1", "rtlsdr"), "rtlsdr");

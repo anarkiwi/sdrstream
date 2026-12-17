@@ -45,6 +45,19 @@ bool parseBool(const std::string &v) {
 
 std::string boolString(bool v) { return v ? "true" : "false"; }
 
+SoapySDR::Range parseRange(const std::string &v) {
+  const auto colon = v.find(':');
+  if (colon == std::string::npos) {
+    throw std::invalid_argument("sdrstream_sim: not a MIN:MAX range: " + v);
+  }
+  const double lo = std::stod(v.substr(0, colon));
+  const double hi = std::stod(v.substr(colon + 1));
+  if (lo > hi) {
+    throw std::invalid_argument("sdrstream_sim: empty range: " + v);
+  }
+  return {lo, hi, 1.0};
+}
+
 SoapySDR::ArgInfo argInfo(const std::string &key, const std::string &value,
                           SoapySDR::ArgInfo::Type type,
                           const std::string &description) {
@@ -91,6 +104,16 @@ SimDevice::SimDevice(const SoapySDR::Kwargs &args) {
                              get("presence", ""));
   }
   serial_ = get("serial", "sim0");
+  driverKey_ = get("driver_key", kDriverKey);
+  hardwareKey_ = get("hardware_key", "sim");
+  manufacturer_ = get("manufacturer", "");
+  product_ = get("product", "");
+  const auto range = [&](const char *key, const SoapySDR::Range &fallback) {
+    const auto it = args.find(key);
+    return it == args.end() ? fallback : parseRange(it->second);
+  };
+  freqRange_ = range("freq_range", SoapySDR::Range(kMinFreq, kMaxFreq, 1.0));
+  tuneRange_ = range("tune_range", freqRange_);
   presence_ = get("presence", "");
   const auto vanish = get("vanish", "error");
   if (vanish != "error" && vanish != "timeout") {
@@ -117,12 +140,19 @@ SimDevice::SimDevice(const SoapySDR::Kwargs &args) {
 
 SimDevice::~SimDevice() = default;
 
-std::string SimDevice::getDriverKey() const { return kDriverKey; }
+std::string SimDevice::getDriverKey() const { return driverKey_; }
 
-std::string SimDevice::getHardwareKey() const { return "sim"; }
+std::string SimDevice::getHardwareKey() const { return hardwareKey_; }
 
 SoapySDR::Kwargs SimDevice::getHardwareInfo() const {
-  return {{"serial", serial_}};
+  SoapySDR::Kwargs info{{"serial", serial_}};
+  if (!manufacturer_.empty()) {
+    info["manufacturer"] = manufacturer_;
+  }
+  if (!product_.empty()) {
+    info["product"] = product_;
+  }
+  return info;
 }
 
 size_t SimDevice::getNumChannels(const int direction) const {
@@ -381,7 +411,8 @@ void SimDevice::setFrequency(const int direction, const size_t channel,
   std::lock_guard lock(mu_);
   auto &c = chan(direction, channel);
   const double target = std::round(frequency);
-  c.rf = std::round(std::clamp(target + offset, kMinFreq, kMaxFreq));
+  c.rf = std::round(
+      std::clamp(target + offset, tuneRange_.minimum(), tuneRange_.maximum()));
   c.bb = std::clamp(target - c.rf, -c.rate / 2, c.rate / 2);
   recordFrequency(c);
 }
@@ -392,7 +423,8 @@ void SimDevice::setFrequency(const int direction, const size_t channel,
   std::lock_guard lock(mu_);
   auto &c = chan(direction, channel);
   if (name == "RF") {
-    c.rf = std::round(std::clamp(frequency, kMinFreq, kMaxFreq));
+    c.rf = std::round(
+        std::clamp(frequency, tuneRange_.minimum(), tuneRange_.maximum()));
   } else if (name == "BB") {
     c.bb = std::clamp(frequency, -c.rate / 2, c.rate / 2);
   } else {
@@ -430,7 +462,7 @@ SimDevice::listFrequencies(const int direction, const size_t channel) const {
 SoapySDR::RangeList SimDevice::getFrequencyRange(const int direction,
                                                  const size_t channel) const {
   chan(direction, channel);
-  return {SoapySDR::Range(kMinFreq, kMaxFreq, 1.0)};
+  return {freqRange_};
 }
 
 SoapySDR::RangeList

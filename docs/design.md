@@ -54,18 +54,23 @@ device's driver key (SoapyUHD reports the USRP type there, e.g. `b200`):
 
 | capability | from |
 |---|---|
-| `hardware_time`, `timed_streams` | `hasHardwareTime()` |
+| `hardware_time`, `timed_streams` | `hasHardwareTime()` and the driver table |
 | `timed_commands` | hardware time and the driver table |
 | `chained_bursts` | the driver table |
 | `device_barrier` | hardware time and the driver table |
 | `registers`, `gpio`, `sensors` | the module lists any |
 | `pps`, `property_tree` | no (UHD backend) |
 
-| module | timed commands | chained bursts | device barrier |
-|---|---|---|---|
-| `uhd` | yes | yes | yes |
-| `sdrstream_sim` | yes | yes | yes |
-| any other | no | no | no |
+| module | hardware time | timed commands | chained bursts | device barrier |
+|---|---|---|---|---|
+| `uhd` | yes | yes | yes | yes |
+| `sdrstream_sim` | yes | yes | yes | yes |
+| `rtlsdr` | no | no | no | no |
+| any other | yes | no | no | no |
+
+"Hardware time" yes means the module's `hasHardwareTime()` is believed.
+SoapyRTLSDR's is derived from a sample counter, not a device clock, so its
+read timestamps are ignored and samples are stamped with host time.
 
 Timed commands set `setHardwareTime(t, "CMD")` around the driver calls.
 Stream commands map to `activateStream` (`START_CONTINUOUS`: no element
@@ -82,6 +87,39 @@ time on a burst's first write, `END_BURST` on its last), and
 acknowledgement, `SOAPY_SDR_UNDERFLOW` an underflow, `SOAPY_SDR_TIME_ERROR`
 a late burst, `SOAPY_SDR_CORRUPTION` a sequence error, other errors
 `other`; a module that returns `SOAPY_SDR_NOT_SUPPORTED` gives no reports.
+
+### RTL-SDR
+
+RTL2832U dongles go through SoapyRTLSDR (`driver=rtlsdr`) and librtlsdr,
+which the image ships at 2.0.2 or later, the release that supports the
+RTL-SDR Blog V4 (its build and image stages fail on an older one).
+
+- Supported: any dongle librtlsdr knows (R820T, R828D, E4000, FC0012,
+  FC0013, FC2580 tuners), including the RTL-SDR Blog V4 (USB `0bda:2838`,
+  manufacturer `RTLSDRBlog`, product `Blog V4`, R828D tuner).
+- Identification: the USB strings are read through librtlsdr for the
+  device index SoapyRTLSDR opened, and matched exactly against a table of
+  models whose range differs from what SoapyRTLSDR reports for the tuner.
+  `radio info` adds `manufacturer`, `product`, `serial` and, for a known
+  model, `model` to `hardware_info`. For the Blog V4 (`model: RTL-SDR Blog
+  V4`) the RX frequency range is 0.5 to 1766 MHz.
+- HF on the Blog V4: below 28.8 MHz tune the wanted frequency directly;
+  librtlsdr switches in the upconverter and filters. Direct sampling is not
+  used for it.
+- Bias tee: the `biastee` setting (`--setting biastee=true`, `setting set`)
+  or the rtl_tcp `0e` command.
+- RX only, with no hardware time (see [Soapy capabilities](#soapy-capabilities)):
+  no timed streams or commands, chained bursts or device barrier; timing
+  falls back to the host.
+- The host's DVB-T driver (`dvb_usb_rtl28xxu`) claims the dongle.
+  librtlsdr detaches it when the server runs as root (the image's default),
+  but blacklisting it on the host is recommended
+  (`echo blacklist dvb_usb_rtl28xxu > /etc/modprobe.d/rtl-sdr.conf`).
+- `--device /dev/bus/usb` snapshots the device nodes at container start. For
+  a radio that may be plugged in later or re-enumerate (a remote radio that
+  is powered down and comes back), bind the bus and allow USB character
+  devices instead: `-v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule
+  'c 189:* rmw'`, with `sdrstreamctl rx --retry forever` on the client.
 
 ### UHD backend
 
@@ -542,10 +580,12 @@ segment's frequency.
 dump1090 (FlightAware's) reads samples from stdin (`--ifile - --iformat
 UC8`, 2.4 Msps), so `sdrstreamctl rx` on the decoding host pipes them in.
 
-On the host with the radio:
+On the host with the radio (the USB bus is bound so a radio that comes back
+after a power cut is seen again; see [RTL-SDR](#rtl-sdr)):
 
 ```bash
-docker run -d --name sdrstream --device /dev/bus/usb \
+docker run -d --name sdrstream \
+    -v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw' \
     -p 50051:50051 -p 5600:5600 sdrstream
 ```
 
@@ -685,7 +725,9 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   bursts, timed and late starts, retuning per capture, raw files and stdin,
   two channels, Ctrl-C and errors.
 - `soapy_sim` device args: `serial`, `rx_channels`, `tx_channels`,
-  `signal=adsb`, and `presence=PATH`: the device exists only while `PATH`
+  `signal=adsb`; `driver_key`, `hardware_key`, `manufacturer`, `product`,
+  `freq_range=MIN:MAX` (reported) and `tune_range=MIN:MAX` (clamped to) to
+  present as another driver, e.g. SoapyRTLSDR with a Blog V4; and `presence=PATH`: the device exists only while `PATH`
   does; while it is missing, enumeration and opening fail and reads fail
   (`vanish=error`, the default) or time out (`vanish=timeout`). The `rx`
   retry tests use it for a radio that disappears and returns, and restart
@@ -716,8 +758,14 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   drops. Transmit, at 433.92 MHz and 0 dB gain in bursts of 40 ms: a
   device-timed burst acknowledged without underflow, a burst timed at the
   stream's start reported late, and a stream starved between two pieces
-  reporting an underflow. Not run in CI. The tests take `SDRSTREAM_HW_ARGS` (device args;
-  unset skips them), `SDRSTREAM_HW_BACKENDS` (default `uhd,soapy`),
+  reporting an underflow. Checks needing a capability the device lacks (by
+  `radio info`) are skipped. On an RTL-SDR Blog V4 (`tools/hw-check.sh
+  --args driver=rtlsdr`) it also checks the reported range, the rtl_tcp
+  tuner type 6 and 29 gains, 2.4 Msps without drops at 1090 MHz and
+  7.1 MHz, and the `biastee` setting reading back. Not run in CI. The tests
+  take `SDRSTREAM_HW_ARGS` (device args; unset skips them),
+  `SDRSTREAM_HW_BACKENDS` (default `uhd,soapy`, or `soapy` when the device
+  args name a `driver=`),
   `SDRSTREAM_HW_SOAPY_ARGS` (default `driver=uhd,` and the device args),
   `SDRSTREAM_HW_FREQ`, `SDRSTREAM_HW_GAIN`, `SDRSTREAM_HW_RATE`,
   `SDRSTREAM_HW_HOST` (the server's address for data) and

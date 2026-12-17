@@ -4,6 +4,7 @@ add_executable(
   e2e_test.cpp
   executor_scheduler_test.cpp
   rx_path_test.cpp
+  rtlsdr_model_test.cpp
   rx_test.cpp
   soapy_device_test.cpp
   tx_path_test.cpp
