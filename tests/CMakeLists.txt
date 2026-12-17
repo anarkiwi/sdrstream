@@ -48,6 +48,7 @@ if(SDRSTREAM_COVERAGE)
     USES_TERMINAL)
 endif()
 add_subdirectory(wire)
+add_subdirectory(dsp)
 target_sources(sdrstream_tests PRIVATE rtltcp_protocol_test.cpp rtltcp_test.cpp)
 target_sources(sdrstream_tests PRIVATE ctl_commands_test.cpp ctl_options_test.cpp ctl_sigmf_test.cpp
                                       ctl_tx_test.cpp)
