@@ -1,0 +1,111 @@
+#pragma once
+
+// Power squelch with the behaviour of GNU Radio's analog.pwr_squelch_cc in
+// non-gating mode: closed samples are replaced by zero rather than dropped.
+
+#include "sdrstream/v1/sdrstream.pb.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace sdrstream::dsp {
+
+namespace v1 = sdrstream::v1;
+
+struct SquelchConfig {
+  // Open when the filtered power |x|^2 reaches 10^(threshold_db / 10);
+  // 0 dB is a full-scale sinusoid.
+  double threshold_db = -50.0;
+  // Single pole IIR power filter, y = alpha * x + (1 - alpha) * y, in (0, 1].
+  double alpha = 1e-4;
+  // Samples of raised-cosine attack and decay; 0 opens and closes abruptly.
+  unsigned ramp = 0;
+  // Samples to stay open after the power falls below the threshold, reset
+  // whenever it is reached again; 0 closes immediately as GNU Radio does.
+  unsigned hold = 0;
+};
+
+inline constexpr unsigned MAX_RAMP = 1u << 20;
+
+// A squelch_sob (first open sample) or squelch_eob (first closed sample)
+// event, at the item index GNU Radio tags, relative to the process() call.
+struct Edge {
+  enum Kind { SOB, EOB };
+  size_t index = 0;
+  Kind kind = SOB;
+  bool operator==(const Edge &) const = default;
+};
+
+class PowerSquelch {
+public:
+  // Throws std::invalid_argument for a non-finite threshold, alpha outside
+  // (0, 1] or ramp above MAX_RAMP.
+  explicit PowerSquelch(const SquelchConfig &config);
+  PowerSquelch(const PowerSquelch &) = delete;
+  PowerSquelch &operator=(const PowerSquelch &) = delete;
+
+  // Gate n items in place. Each of channels holds n samples of format (CF32,
+  // CS16, CS8 or CU8). The power driving the squelch is the per-sample
+  // maximum of |x|^2 over the channels, or that of trigger_channel alone.
+  // Every channel is gated identically: closed samples become the format's
+  // zero (CU8: 127), ramp samples are scaled by the envelope and open
+  // samples are left untouched. Edges are appended in index order. Throws
+  // std::invalid_argument for an unsupported format, no channels or a
+  // trigger_channel out of range; the state is unchanged.
+  void process(v1::SampleFormat format, std::span<void *const> channels,
+               size_t n, std::optional<size_t> trigger_channel,
+               std::vector<Edge> &edges);
+
+  // Back to the initial state: muted, filtered power zero.
+  void reset();
+  // Open or opening (GNU Radio's unmuted()).
+  bool open() const;
+  const SquelchConfig &config() const { return config_; }
+
+private:
+  enum class State { MUTED, ATTACK, UNMUTED, DECAY };
+
+  void power(v1::SampleFormat format, std::span<void *const> channels,
+             size_t offset, size_t n, std::optional<size_t> trigger);
+  void gate(v1::SampleFormat format, std::span<void *const> channels,
+            size_t offset, size_t n);
+  void run(size_t offset, size_t n, std::vector<Edge> &edges);
+
+  SquelchConfig config_;
+  double threshold_;
+  double one_minus_alpha_;
+  std::vector<float> window_;
+
+  State state_ = State::MUTED;
+  double pwr_ = 0.0;
+  unsigned ramped_ = 0;
+  unsigned held_ = 0;
+  float envelope_ = 0.0f;
+  bool tag_next_unmuted_ = true;
+
+  struct VolkFree {
+    void operator()(void *p) const;
+  };
+  template <typename T> using Buffer = std::unique_ptr<T[], VolkFree>;
+  Buffer<float> samples_; // two floats per item of a block
+  Buffer<float> mag_;
+  Buffer<float> pwr_block_;
+  Buffer<float> gain_;
+  Buffer<int8_t> bytes_; // two bytes per item of a block
+};
+
+// The alpha of a single pole IIR with time constant tau_seconds at rate
+// samples per second: 1 - exp(-1 / (tau * rate)). Throws
+// std::invalid_argument unless both are positive.
+double alpha_from_tau(double tau_seconds, double rate);
+
+// n samples of format to CF32 with VOLK, scaled as wire::convert scales
+// them; scratch holds 2 * n bytes, used for CU8 only.
+void to_cf32(v1::SampleFormat format, const void *in, float *out,
+             int8_t *scratch, size_t n);
+
+} // namespace sdrstream::dsp
