@@ -36,6 +36,8 @@ TEST(CtlParse, Numbers) {
   EXPECT_EQ(ctl::parse_number("100K"), 100e3);
   EXPECT_EQ(ctl::parse_number("1.5G"), 1.5e9);
   EXPECT_EQ(ctl::parse_number("-3"), -3);
+  EXPECT_DOUBLE_EQ(ctl::parse_number("5u"), 5e-6);
+  EXPECT_DOUBLE_EQ(ctl::parse_number("-40"), -40);
   for (const char *bad : {"", "M", "1m", "1 M", "abc", "1e", "inf", "1MM"}) {
     EXPECT_THROW(ctl::parse_number(bad), UsageError) << bad;
   }
@@ -253,6 +255,98 @@ TEST(CtlStreamCreate, Builds) {
   EXPECT_EQ(sc.rtltcp().tuner_type(), 5u);
   r.tags = true;
   EXPECT_THROW(ctl::build_stream_create(r), UsageError);
+  r.tags = false;
+  r.compress = "zstd";
+  EXPECT_THROW(ctl::build_stream_create(r), UsageError);
+}
+
+TEST(CtlStreamCreate, Compression) {
+  ctl::StreamOptions o;
+  o.stream_id = "s";
+  o.radio = "r";
+  EXPECT_FALSE(ctl::build_stream_create(o).zmq().has_compression());
+  o.compress = "ZSTD:5";
+  auto sc = ctl::build_stream_create(o);
+  EXPECT_EQ(sc.zmq().compression().codec(), v1::Compression::ZSTD);
+  EXPECT_EQ(sc.zmq().compression().level(), 5);
+  o.compress = "none";
+  EXPECT_EQ(ctl::build_stream_create(o).zmq().compression().codec(),
+            v1::Compression::NONE);
+  for (const char *bad : {"zstd:", "zstd:fast", "zstd:1000", "lz4"}) {
+    o.compress = bad;
+    EXPECT_THROW(ctl::build_stream_create(o), UsageError) << bad;
+  }
+  EXPECT_EQ(ctl::parse_compression("zstd").level(), 1);
+}
+
+TEST(CtlStreamCreate, Squelch) {
+  ctl::StreamOptions o;
+  o.stream_id = "s";
+  o.radio = "r";
+  EXPECT_FALSE(ctl::build_stream_create(o).zmq().has_squelch());
+  o.squelch.threshold = "-40";
+  auto sq = ctl::build_stream_create(o).zmq().squelch();
+  EXPECT_EQ(sq.threshold_db(), -40);
+  EXPECT_EQ(sq.alpha(), 1e-4);
+  EXPECT_EQ(sq.tau(), 0);
+  EXPECT_TRUE(sq.tags());
+  EXPECT_FALSE(sq.has_trigger_channel());
+  o.squelch.tau = "5u";
+  o.squelch.ramp = 4;
+  o.squelch.hold = "100u";
+  o.squelch.tags = false;
+  o.squelch.channel = "1";
+  sq = ctl::build_stream_create(o).zmq().squelch();
+  EXPECT_EQ(sq.alpha(), 0);
+  EXPECT_DOUBLE_EQ(sq.tau(), 5e-6);
+  EXPECT_EQ(sq.ramp(), 4u);
+  EXPECT_DOUBLE_EQ(sq.hold(), 1e-4);
+  EXPECT_FALSE(sq.tags());
+  EXPECT_EQ(sq.trigger_channel(), 1u);
+  o.squelch.alpha = "0.5";
+  EXPECT_THROW(ctl::build_stream_create(o), UsageError);
+  o.squelch.tau.clear();
+  EXPECT_EQ(ctl::build_stream_create(o).zmq().squelch().alpha(), 0.5);
+  o.squelch.channel = "0x100000000";
+  EXPECT_THROW(ctl::build_stream_create(o), UsageError);
+  o.squelch.channel = "x";
+  EXPECT_THROW(ctl::build_stream_create(o), UsageError);
+  o.squelch.channel.clear();
+  o.squelch.threshold = "loud";
+  EXPECT_THROW(ctl::build_stream_create(o), UsageError);
+  ctl::SquelchOptions lone;
+  lone.ramp = 3;
+  EXPECT_THROW(ctl::parse_squelch(lone), UsageError);
+  lone.ramp = 0;
+  EXPECT_FALSE(ctl::parse_squelch(lone));
+  lone.hold = "1";
+  EXPECT_THROW(ctl::parse_squelch(lone), UsageError);
+  o.squelch.threshold = "-40";
+  o.rtltcp = "0.0.0.0:1234";
+  EXPECT_THROW(ctl::build_stream_create(o), UsageError);
+}
+
+TEST(CtlSquelchMeter, OpenFromTags) {
+  const auto tag = [](uint64_t offset, std::string_view key) {
+    return wire::Tag{offset, std::string(key), {}};
+  };
+  ctl::SquelchMeter m;
+  m.add(0, 100, {});
+  EXPECT_EQ(m.open(), 0u);
+  m.add(100, 100,
+        {tag(110, wire::SQUELCH_SOB), tag(150, wire::SQUELCH_EOB),
+         tag(180, wire::SQUELCH_SOB), tag(120, wire::RX_TIME)});
+  EXPECT_EQ(m.open(), 60u);
+  m.add(200, 50, {tag(230, wire::SQUELCH_EOB), tag(260, wire::SQUELCH_SOB)});
+  EXPECT_EQ(m.open(), 90u);
+  m.add(250, 10, {tag(250, wire::SQUELCH_SOB), tag(250, wire::SQUELCH_EOB)});
+  EXPECT_EQ(m.open(), 90u);
+  EXPECT_EQ(m.samples(), 260u);
+  m.add(260, 10, {tag(260, wire::SQUELCH_SOB)});
+  m.restart();
+  m.add(300, 10, {});
+  EXPECT_EQ(m.open(), 100u);
+  EXPECT_EQ(m.samples(), 280u);
 }
 
 TEST(CtlEndpoints, ServerAndData) {
@@ -328,6 +422,32 @@ TEST(CtlProgress, Line) {
   q.update(1, 0, 0);
   q.finish(1, 0, 0);
   EXPECT_TRUE(quiet.str().empty());
+}
+
+TEST(CtlProgress, Wire) {
+  std::ostringstream err;
+  ctl::Progress p(err, true, std::nullopt, std::chrono::milliseconds(0));
+  EXPECT_EQ(p.wire_fields(1e6), "");
+  p.set_wire(1000, 1000, false);
+  EXPECT_EQ(p.wire_fields(1.5e6), ", wire 12.00 Mbps");
+  p.set_wire(1000, 3500, true);
+  EXPECT_EQ(p.wire_fields(0), ", wire 0.00 Mbps, ratio 3.50");
+  p.update(0, 0, 0);
+  EXPECT_NE(err.str().find("dropped 0, wire 0.00 Mbps, ratio 3.50]"),
+            std::string::npos)
+      << err.str();
+  EXPECT_EQ(p.squelch_fields(), "");
+  p.set_squelch(0, 0);
+  EXPECT_EQ(p.squelch_fields(), ", open 0.0%");
+  p.set_squelch(1, 8);
+  EXPECT_EQ(p.squelch_fields(), ", open 12.5%");
+  p.update(0, 0, 0);
+  EXPECT_NE(err.str().find("ratio 3.50, open 12.5%]"), std::string::npos)
+      << err.str();
+  // Before anything arrives there is no ratio.
+  ctl::Progress q(err, true, std::nullopt);
+  q.set_wire(0, 0, true);
+  EXPECT_EQ(q.wire_fields(0), ", wire 0.00 Mbps");
 }
 
 TEST(CtlRetry, Policy) {

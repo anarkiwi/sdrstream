@@ -29,6 +29,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ZMQ REQUIRED IMPORTED_TARGET libzmq)
+pkg_check_modules(ZSTD REQUIRED IMPORTED_TARGET libzstd)
 pkg_check_modules(RTLSDR REQUIRED IMPORTED_TARGET librtlsdr>=2.0.2)
 find_path(CPPZMQ_INCLUDE_DIR zmq.hpp REQUIRED)
 
@@ -39,7 +40,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(CLI11)
 
 add_subdirectory(proto)
-foreach(dir src/common src/wire src/client src/daemon src/ctl src/tools soapy_sim)
+foreach(dir src/common src/wire src/dsp src/client src/daemon src/ctl src/tools soapy_sim)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/CMakeLists.txt)
     add_subdirectory(${dir})
   endif()

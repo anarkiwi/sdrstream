@@ -54,6 +54,11 @@ public:
     sock_.send(zmq::buffer(m));
   }
   void send_raw(std::string_view bytes) { sock_.send(zmq::buffer(bytes)); }
+  // As send, compressed by codec.
+  void send(wire::Codec &codec, uint64_t offset, std::vector<Tag> tags,
+            std::string_view items, bool header = true) {
+    send_raw(codec.compress(wire::encode_message(offset, tags, items, header)));
+  }
 
 private:
   zmq::context_t ctx_;
@@ -452,6 +457,11 @@ TEST(StreamReader, InvalidConfig) {
                  c.endpoints = {"bogus://x"};
                })),
                std::runtime_error);
+  EXPECT_THROW(StreamReader(bad([](auto &c) {
+                 c.compression.set_codec(v1::Compression::ZSTD);
+                 c.compression.set_level(1000);
+               })),
+               std::invalid_argument);
   StreamReader ok(bad([](auto &) {}));
   Bufs two(2, 1, 8);
   EXPECT_THROW(ok.recv(two.ptrs, 1, 10ms), std::invalid_argument);
@@ -466,6 +476,101 @@ TEST(StreamReader, MalformedMessages) {
   EXPECT_THROW(reader.recv(out.ptrs, 10, 2s), std::invalid_argument);
   feed.send(0, {}, "abc");
   EXPECT_THROW(reader.recv(out.ptrs, 10, 2s), std::invalid_argument);
+}
+
+v1::Compression zstd() {
+  v1::Compression c;
+  c.set_codec(v1::Compression::ZSTD);
+  return c;
+}
+
+TEST(StreamReader, Compressed) {
+  TempDir dir;
+  StreamReaderConfig cfg = pull_config({dir.endpoint("a")});
+  cfg.compression = zstd();
+  StreamReader reader(cfg);
+  Feeder feed(reader.endpoints()[0]);
+  wire::Codec codec(zstd());
+  feed.send(codec, 1000,
+            {tag(1000, wire::RX_TIME, wire::time_value(5500000000))},
+            std::string(800 * 8, '\0'));
+  feed.send(codec, 1800, {tag(1800, wire::MARKER, U(3))}, "");
+  feed.send(codec, 1800, {tag(1802, wire::RX_EOB, B(true))},
+            cf32_items(1800, 3));
+  Bufs out(1, 1000, 8);
+  ReadResult r = reader.recv(out.ptrs, 1000, 2s);
+  EXPECT_EQ(r.n, 803u);
+  EXPECT_EQ(r.offset, 1000u);
+  EXPECT_TRUE(r.timed);
+  EXPECT_EQ(r.time_ns, 5500000000);
+  EXPECT_TRUE(r.eob);
+  EXPECT_EQ(r.markers, std::vector<uint64_t>{3});
+  EXPECT_EQ(out.as<cf>(0)[799], cf(0, 0));
+  EXPECT_EQ(out.as<cf>(0)[802], cf(1802, 0));
+  const std::vector<Tag> first = {
+      tag(1000, wire::RX_TIME, wire::time_value(5500000000))};
+  const uint64_t plain =
+      wire::encode_message(1000, first, std::string(800 * 8, '\0'), true)
+          .size();
+  EXPECT_GT(reader.message_bytes(), plain);
+  EXPECT_LT(reader.wire_bytes(), plain);
+}
+
+TEST(StreamReader, CompressedWithoutTagsInterleaved) {
+  TempDir dir;
+  StreamReaderConfig cfg = pull_config({dir.endpoint("a")}, 2);
+  cfg.tags = false;
+  cfg.layout = v1::INTERLEAVED;
+  cfg.wire_format = v1::CS16;
+  cfg.output_format = v1::CF32;
+  cfg.compression = zstd();
+  StreamReader reader(cfg);
+  Feeder feed(reader.endpoints()[0]);
+  wire::Codec codec(zstd());
+  std::vector<int16_t> items;
+  for (int16_t k = 0; k < 64; ++k) {
+    items.insert(items.end(), {k, 0, static_cast<int16_t>(-k), 0});
+  }
+  const std::string bytes(reinterpret_cast<const char *>(items.data()),
+                          items.size() * 2);
+  feed.send(codec, 0, {}, bytes, false);
+  Bufs out(2, 64, 8);
+  ReadResult r = reader.recv(out.ptrs, 64, 2s);
+  ASSERT_EQ(r.n, 64u);
+  EXPECT_FLOAT_EQ(out.as<cf>(0)[63].real(), 63.0f / 32767.0f);
+  EXPECT_FLOAT_EQ(out.as<cf>(1)[63].real(), -63.0f / 32767.0f);
+  EXPECT_EQ(reader.message_bytes(), bytes.size());
+}
+
+TEST(StreamReader, CompressedMalformed) {
+  TempDir dir;
+  StreamReaderConfig cfg = pull_config({dir.endpoint("a")});
+  cfg.compression = zstd();
+  StreamReader reader(cfg);
+  Feeder feed(reader.endpoints()[0]);
+  Bufs out(1, 10, 8);
+  // An uncompressed message on a compressed stream.
+  feed.send(0, {}, cf32_items(0, 3));
+  EXPECT_THROW(reader.recv(out.ptrs, 10, 2s), std::invalid_argument);
+  wire::Codec codec(zstd());
+  std::string frame(
+      codec.compress(wire::encode_message(0, {}, cf32_items(0, 3), true)));
+  frame.pop_back();
+  feed.send_raw(frame);
+  EXPECT_THROW(reader.recv(out.ptrs, 10, 2s), std::invalid_argument);
+  feed.send(codec, 0, {}, cf32_items(0, 3));
+  EXPECT_EQ(reader.recv(out.ptrs, 10, 2s).n, 3u);
+}
+
+TEST(StreamReader, UncompressedByteCounts) {
+  TempDir dir;
+  StreamReader reader(pull_config({dir.endpoint("a")}));
+  Feeder feed(reader.endpoints()[0]);
+  feed.send(0, {}, cf32_items(0, 4));
+  Bufs out(1, 10, 8);
+  EXPECT_EQ(reader.recv(out.ptrs, 10, 2s).n, 4u);
+  EXPECT_EQ(reader.wire_bytes(), reader.message_bytes());
+  EXPECT_EQ(reader.wire_bytes(), 19u + 4 * 8);
 }
 
 } // namespace

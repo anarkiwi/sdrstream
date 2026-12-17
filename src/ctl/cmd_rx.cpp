@@ -34,6 +34,8 @@ struct RxOptions {
   bool tags = true;
   bool quiet = false;
   std::string socket = "push";
+  std::string compress = "none";
+  SquelchOptions squelch;
   double timeout = 10;
   std::string retry = "0";
   double retry_delay = 1;
@@ -99,6 +101,12 @@ struct RxState {
   std::vector<uint32_t> channels;
   v1::SampleFormat wire_format = v1::CF32;
   v1::ZmqTransport::Socket socket = v1::ZmqTransport::PUSH;
+  v1::Compression compression;
+  std::optional<v1::Squelch> squelch;
+  SquelchMeter squelch_meter;
+  // Received across attempts, on the wire and decompressed.
+  uint64_t wire_bytes = 0;
+  uint64_t message_bytes = 0;
   std::unique_ptr<Recorder> recorder;
   std::optional<uint64_t> total;
   Progress *progress = nullptr;
@@ -231,7 +239,14 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
   z->set_socket(st.socket);
   z->add_endpoints(bind_endpoint(o.data, ctx.server, unique));
   z->set_tags(o.tags);
+  *z->mutable_compression() = st.compression;
+  if (st.squelch) {
+    *z->mutable_squelch() = *st.squelch;
+  }
   const auto created = call(*session, req, "stream create").stream_create();
+  const bool metered =
+      o.tags && created.has_squelch() && created.squelch().tags();
+  st.squelch_meter.restart();
 
   StreamReaderConfig rc;
   rc.endpoints = {connect_endpoint(created.endpoints(0), o.data, ctx.server)};
@@ -241,7 +256,18 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
   rc.wire_format = st.wire_format;
   rc.layout = channels.size() > 1 ? v1::INTERLEAVED : v1::SEPARATE;
   rc.channels = channels.size();
+  rc.compression = created.compression();
   StreamReader reader(rc);
+  const bool compressed = wire::compressed(created.compression());
+  uint64_t counted_wire = 0;
+  uint64_t counted_message = 0;
+  const auto count_wire = [&] {
+    st.wire_bytes += reader.wire_bytes() - counted_wire;
+    st.message_bytes += reader.message_bytes() - counted_message;
+    counted_wire = reader.wire_bytes();
+    counted_message = reader.message_bytes();
+    st.progress->set_wire(st.wire_bytes, st.message_bytes, compressed);
+  };
 
   req.Clear();
   req.mutable_stream_start()->set_stream_id(stream_id);
@@ -314,6 +340,7 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
           std::min<uint64_t>(want, *total - recorder.samples()));
     }
     const auto r = reader.recv(ptrs, want, kPoll);
+    count_wire();
     const auto now = std::chrono::steady_clock::now();
     if (r.error == "timeout" && r.tags.empty()) {
       if (session->closed()) {
@@ -331,6 +358,11 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
     last_data = now;
     if (r.n > 0 && !first_data) {
       first_data = now;
+    }
+    if (metered) {
+      st.squelch_meter.add(r.offset, r.n, r.tags);
+      st.progress->set_squelch(st.squelch_meter.open(),
+                               st.squelch_meter.samples());
     }
     if (!recorder.add(r, ptrs, r.error.empty() ? r.n : 0)) {
       return end({Attempt::Outcome::DONE, {}, false, 0});
@@ -358,6 +390,8 @@ int rx(Context &ctx, const RxOptions &o) {
   if (st.socket == v1::ZmqTransport::SOCKET_UNSPECIFIED) {
     throw UsageError("--socket is push or pub");
   }
+  st.compression = parse_compression(o.compress);
+  st.squelch = parse_squelch(o.squelch);
   RetryPolicy retry(parse_retry(o.retry), o.retry_delay, o.retry_max_delay);
   st.open = load_radio(o.radio);
   st.channels = radio_channels(st.open, o.radio);
@@ -448,6 +482,10 @@ void add_rx(CLI::App &app, Context &ctx) {
                 "default on)");
   cmd->add_option("--socket", o->socket, "push (no loss, one reader) or pub")
       ->capture_default_str();
+  cmd->add_option("--compress", o->compress,
+                  "none, zstd or zstd:LEVEL: compress each data message")
+      ->capture_default_str();
+  add_squelch_options(cmd, o->squelch);
   cmd->add_option("--stall-timeout,--timeout", o->timeout,
                   "Seconds without samples, while streaming, that count as a "
                   "failure")

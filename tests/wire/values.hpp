@@ -46,6 +46,11 @@ inline v1::Value C(double re, double im) {
   v.mutable_c()->set_im(im);
   return v;
 }
+inline v1::Value Nil() {
+  v1::Value v;
+  v.mutable_nil();
+  return v;
+}
 inline v1::Value tuple(std::initializer_list<v1::Value> items) {
   v1::Value v;
   v.mutable_tuple();

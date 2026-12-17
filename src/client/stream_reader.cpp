@@ -49,9 +49,13 @@ struct StreamReader::Impl {
   std::deque<wire::Tag> tags;
   std::optional<uint64_t> pos; // offset of the next sample to read
   uint64_t dropped = 0;
+  uint64_t wire_bytes = 0;
+  uint64_t message_bytes = 0;
   std::vector<uint8_t> scratch;
+  wire::Codec codec;
 
-  explicit Impl(StreamReaderConfig c) : cfg(std::move(c)) {
+  explicit Impl(StreamReaderConfig c)
+      : cfg(std::move(c)), codec(cfg.compression) {
     if (cfg.channels == 0) {
       throw std::invalid_argument("a stream needs at least one channel");
     }
@@ -122,6 +126,14 @@ struct StreamReader::Impl {
     if (!s.sock.recv(msg, zmq::recv_flags::dontwait)) {
       return;
     }
+    wire_bytes += msg.size();
+    if (codec.enabled()) {
+      std::string_view frame(static_cast<const char *>(msg.data()), msg.size());
+      zmq::message_t plain(wire::Codec::content_size(frame));
+      codec.decompress(frame, plain.data(), plain.size());
+      msg = std::move(plain);
+    }
+    message_bytes += msg.size();
     std::string_view bytes(static_cast<const char *>(msg.data()), msg.size());
     wire::Message m = wire::decode_message(bytes, cfg.tags);
     if (m.items.size() % item_size != 0) {
@@ -460,5 +472,9 @@ size_t StreamReader::channels() const { return impl_->cfg.channels; }
 size_t StreamReader::output_sample_size() const { return impl_->out_ss; }
 
 uint64_t StreamReader::dropped() const { return impl_->dropped; }
+
+uint64_t StreamReader::wire_bytes() const { return impl_->wire_bytes; }
+
+uint64_t StreamReader::message_bytes() const { return impl_->message_bytes; }
 
 } // namespace sdrstream

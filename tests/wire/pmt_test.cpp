@@ -23,7 +23,7 @@ std::vector<Case> serializable_cases() {
   return {
       {"true", B(true)},
       {"false", B(false)},
-      {"null", v1::Value()},
+      {"null", Nil()},
       {"long_zero", I(0)},
       {"long_neg", I(-5)},
       {"long_i32max", I(INT32_MAX)},
@@ -43,6 +43,7 @@ std::vector<Case> serializable_cases() {
       {"tuple_nested", tuple({I(1), tuple({S("a"), B(true)})})},
       {"dict", dict({{"kind", S("overflow")}, {"time", rx_time}})},
       {"dict_one", dict({{"a", D(3.0)}})},
+      {"tuple_nil", tuple({Nil(), I(1)})},
   };
 }
 
@@ -100,8 +101,14 @@ TEST(Pmt, DictValueThatIsAList) {
 }
 
 TEST(Pmt, DictEntryWithNilValue) {
-  v1::Value d = dict({{"k", v1::Value()}});
+  v1::Value d = dict({{"k", Nil()}});
   EXPECT_PRED2(same, pmt_deserialize(pmt_serialize(d)), d);
+}
+
+TEST(Pmt, UnsetValueIsNil) {
+  EXPECT_EQ(pmt_serialize(v1::Value()), gold("null"));
+  EXPECT_EQ(pmt_serialize(tuple({v1::Value(), I(1)})), gold("tuple_nil"));
+  EXPECT_PRED2(same, pmt_deserialize(pmt_serialize(v1::Value())), Nil());
 }
 
 TEST(Pmt, SymbolLimit) {

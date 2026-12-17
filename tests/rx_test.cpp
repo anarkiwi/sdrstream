@@ -1,15 +1,18 @@
 #include "rx_util.hpp"
+#include "sdrstream/dsp/squelch.hpp"
 #include "sdrstreamd/core.hpp"
 #include "sim_signal.hpp"
 #include "test_util.hpp"
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
 
 using namespace sdrstream::test;
+using namespace std::chrono_literals;
 namespace sim = sdrstream::sim;
 namespace wire = sdrstream::wire;
 using sdrstreamd::SessionPtr;
@@ -209,6 +212,473 @@ TEST_F(RxTest, EveryWireFormatAndSeveralStreamsOnOneChannel) {
   for (size_t i = 0; i < m.n; ++i) {
     EXPECT_LT(std::abs(wire_sample(v1::CU8, m.items, i)), 0.53);
   }
+}
+
+v1::Compression zstd_compression(int level = 0) {
+  v1::Compression c;
+  c.set_codec(v1::Compression::ZSTD);
+  c.set_level(level);
+  return c;
+}
+
+TEST_F(RxTest, CompressedStreamCarriesTheSameSamplesAndTags) {
+  open("rx_mode: MANUAL, " + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CS16, zmq: {socket: PUSH, tags: true}");
+  EXPECT_EQ(plain.compression().codec(), v1::Compression::NONE);
+  const auto packed = create("packed", "wire_format: CS16, zmq: {socket: "
+                                       "PUSH, tags: true, compression: "
+                                       "{codec: ZSTD}}");
+  EXPECT_EQ(packed.compression().codec(), v1::Compression::ZSTD);
+  EXPECT_EQ(packed.compression().level(), wire::ZSTD_DEFAULT_LEVEL);
+  EXPECT_EQ(packed.item_size(), plain.item_size());
+  const auto untagged =
+      create("untagged", "wire_format: CU8, zmq: {socket: PUSH, compression: "
+                         "{codec: ZSTD, level: 5}}");
+  EXPECT_EQ(untagged.compression().level(), 5);
+  RxCollector a(plain.endpoints(0), 4);
+  RxCollector b(packed.endpoints(0), 4, true, ZMQ_PULL, zstd_compression());
+  RxCollector u(untagged.endpoints(0), 2, false, ZMQ_PULL, zstd_compression());
+  for (const auto *id : {"plain", "packed", "untagged"}) {
+    start(id);
+  }
+  ASSERT_TRUE(call("tags: [{key: first, value: {u: 7}}]\n"
+                   "stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                   "num_samples: 20000}")
+                  .has_ok());
+  for (auto *rx : {&a, &b, &u}) {
+    ASSERT_TRUE(rx->wait_items(20000));
+  }
+  // A marker after the burst goes out in a message without items.
+  const auto bar = call("barrier: {radio_id: r, mark_streams: true}");
+  ASSERT_TRUE(bar.has_barrier()) << bar.DebugString();
+  ASSERT_TRUE(a.wait_tag("sdrstream_marker"));
+  ASSERT_TRUE(b.wait_tag("sdrstream_marker"));
+  ASSERT_TRUE(b.wait([](const auto &msgs) { return msgs.back().n == 0; }));
+
+  const auto da = a.contiguous(0, 20000);
+  const auto db = b.contiguous(0, 20000);
+  ASSERT_TRUE(da && db);
+  EXPECT_TRUE(*da == *db);
+  const auto times = b.tags("rx_time");
+  ASSERT_EQ(times.size(), 1u);
+  EXPECT_EQ(mismatches(*db, v1::CS16, 20000, tone(0, index_of(times[0]))), 0u);
+  const auto ta = a.tags();
+  const auto tb = b.tags();
+  ASSERT_EQ(ta.size(), tb.size());
+  for (size_t i = 0; i < ta.size(); ++i) {
+    EXPECT_EQ(ta[i].offset, tb[i].offset);
+    EXPECT_EQ(ta[i].key, tb[i].key);
+    EXPECT_EQ(ta[i].value.DebugString(), tb[i].value.DebugString());
+  }
+  EXPECT_EQ(b.tags("first").size(), 1u);
+  EXPECT_EQ(b.tags("sdrstream_marker").front().value.u(),
+            bar.barrier().marker_id());
+  const auto du = u.contiguous(0, 20000);
+  ASSERT_TRUE(du);
+  EXPECT_EQ(mismatches(*du, v1::CU8, 20000, tone(0, index_of(times[0]))), 0u);
+
+  // The counts follow each send, so may lag what the reader has.
+  std::map<std::string, v1::StreamStats> stats;
+  const auto read_stats = [&] {
+    const auto status = core_->status();
+    for (const auto &st : status.streams()) {
+      stats[st.stream_id()] = st.stats();
+    }
+    return stats["plain"].wire_bytes() == a.wire_bytes() &&
+           stats["packed"].wire_bytes() == b.wire_bytes();
+  };
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!read_stats() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(10ms);
+  }
+  // Uncompressed, the wire carries the items and the tag headers.
+  EXPECT_EQ(stats["plain"].bytes(), 20000u * 4);
+  EXPECT_GT(stats["plain"].wire_bytes(), stats["plain"].bytes());
+  EXPECT_EQ(stats["plain"].wire_bytes(), a.wire_bytes());
+  EXPECT_EQ(stats["packed"].bytes(), stats["plain"].bytes());
+  EXPECT_LT(stats["packed"].wire_bytes(), stats["packed"].bytes());
+  EXPECT_EQ(stats["packed"].wire_bytes(), b.wire_bytes());
+  EXPECT_EQ(stats["untagged"].bytes(), 20000u * 2);
+  EXPECT_LT(stats["untagged"].wire_bytes(), stats["untagged"].bytes());
+}
+
+TEST_F(RxTest, InvalidCompressionIsRejected) {
+  open();
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, zmq: "
+                  "{compression: {codec: ZSTD, level: 1000}}}"),
+            v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, zmq: "
+                  "{compression: {level: 3}}}"),
+            v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(core_->status().streams_size(), 0);
+  const auto rtl = create("rtl", "rtltcp: {listen: '127.0.0.1:0'}");
+  EXPECT_FALSE(rtl.has_compression());
+}
+
+const std::string kAdsb =
+    "settings: {signal: adsb, adsb_interval_us: '2000'}, ";
+
+using cf = std::complex<float>;
+
+std::vector<cf> as_cf32(const std::string &bytes) {
+  std::vector<cf> out(bytes.size() / sizeof(cf));
+  std::memcpy(out.data(), bytes.data(), out.size() * sizeof(cf));
+  return out;
+}
+
+// What the squelch library makes of samples, with its edges as absolute
+// offsets from first.
+struct Gated {
+  std::vector<cf> samples;
+  std::vector<std::pair<uint64_t, std::string>> edges;
+};
+
+Gated gate_like_gr(std::vector<cf> samples, double threshold_db, double alpha,
+                   unsigned ramp, uint64_t first = 0) {
+  sdrstream::dsp::PowerSquelch squelch(
+      {.threshold_db = threshold_db, .alpha = alpha, .ramp = ramp});
+  std::vector<sdrstream::dsp::Edge> edges;
+  std::vector<void *> ptrs{samples.data()};
+  squelch.process(v1::CF32, ptrs, samples.size(), std::nullopt, edges);
+  Gated g{std::move(samples), {}};
+  for (const auto &e : edges) {
+    g.edges.emplace_back(first + e.index, e.kind == sdrstream::dsp::Edge::SOB
+                                              ? "squelch_sob"
+                                              : "squelch_eob");
+  }
+  return g;
+}
+
+std::vector<std::pair<uint64_t, std::string>> squelch_tags(RxCollector &rx) {
+  std::vector<std::pair<uint64_t, std::string>> out;
+  for (const auto &t : rx.tags()) {
+    if (t.key == "squelch_sob" || t.key == "squelch_eob") {
+      EXPECT_TRUE(t.value.has_nil()) << t.key;
+      out.emplace_back(t.offset, t.key);
+    }
+  }
+  return out;
+}
+
+TEST_F(RxTest, SquelchedStreamIsThePlainStreamGated) {
+  constexpr size_t kItems = 40000;
+  open("rx_mode: MANUAL, " + kAdsb + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CF32, zmq: {socket: PUSH, tags: true}");
+  EXPECT_FALSE(plain.has_squelch());
+  const auto sq = create("sq", "wire_format: CF32, zmq: {socket: PUSH, tags: "
+                               "true, squelch: {threshold_db: -20, alpha: "
+                               "0.2, tags: true}}");
+  ASSERT_TRUE(sq.has_squelch());
+  EXPECT_DOUBLE_EQ(sq.squelch().alpha(), 0.2);
+  const auto ramped =
+      create("ramped", "wire_format: CF32, zmq: {socket: PUSH, tags: true, "
+                       "squelch: {threshold_db: -20, alpha: 0.2, ramp: 4, "
+                       "tags: true}}");
+  const auto untagged =
+      create("untagged", "wire_format: CF32, zmq: {socket: PUSH, tags: true, "
+                         "squelch: {threshold_db: -20, alpha: 0.2}}");
+  RxCollector a(plain.endpoints(0), 8);
+  RxCollector b(sq.endpoints(0), 8);
+  RxCollector r(ramped.endpoints(0), 8);
+  RxCollector u(untagged.endpoints(0), 8);
+  for (const auto *id : {"plain", "sq", "ramped", "untagged"}) {
+    start(id);
+  }
+  ASSERT_TRUE(call("stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                   "num_samples: " +
+                   std::to_string(kItems) + "}")
+                  .has_ok());
+  for (auto *rx : {&a, &b, &r, &u}) {
+    ASSERT_TRUE(rx->wait_items(kItems));
+  }
+  const auto da = a.contiguous(0, kItems);
+  const auto db = b.contiguous(0, kItems);
+  const auto dr = r.contiguous(0, kItems);
+  const auto du = u.contiguous(0, kItems);
+  ASSERT_TRUE(da && db && dr && du);
+  const auto in = as_cf32(*da);
+  const auto out = as_cf32(*db);
+
+  // Closed samples are zero, open ones untouched, and the ADS-B frames are
+  // a small part of the stream.
+  size_t open_items = 0;
+  for (size_t i = 0; i < kItems; ++i) {
+    EXPECT_TRUE(out[i] == cf(0) || out[i] == in[i]) << i;
+    open_items += out[i] != cf(0);
+  }
+  EXPECT_GT(open_items, 1000u);
+  EXPECT_LT(open_items, kItems / 5);
+  const auto tags = squelch_tags(b);
+  EXPECT_GE(tags.size(), 2u * 18);
+  for (const auto &[offset, key] : tags) {
+    if (key == "squelch_sob") {
+      EXPECT_NE(out[offset - 1], cf(0)) << offset;
+    } else {
+      EXPECT_EQ(out[offset], cf(0)) << offset;
+      EXPECT_NE(in[offset], cf(0)) << offset;
+    }
+  }
+
+  const auto want = gate_like_gr(in, -20, 0.2, 0);
+  EXPECT_TRUE(out == want.samples);
+  EXPECT_EQ(tags, want.edges);
+  const auto want_ramped = gate_like_gr(in, -20, 0.2, 4);
+  EXPECT_TRUE(as_cf32(*dr) == want_ramped.samples);
+  EXPECT_EQ(squelch_tags(r), want_ramped.edges);
+  EXPECT_TRUE(*du == *db);
+  EXPECT_TRUE(squelch_tags(u).empty());
+  // The other tags are as on the plain stream.
+  EXPECT_EQ(offsets(b.tags("rx_time")), offsets(a.tags("rx_time")));
+  EXPECT_EQ(offsets(b.tags("rx_eob")), offsets(a.tags("rx_eob")));
+}
+
+TEST_F(RxTest, SquelchGatesEveryChannelBeforeCompression) {
+  constexpr size_t kItems = 40000;
+  open("rx_mode: MANUAL, settings: {signal: adsb, adsb_interval_us: '2000', "
+       "pair_skew: '1'}, " +
+       kTwoChannels);
+  const std::string common =
+      "channels: [0, 1], layout: INTERLEAVED, wire_format: CS16, zmq: "
+      "{socket: PUSH, tags: true, compression: {codec: ZSTD}";
+  const auto plain = create("plain", common + "}");
+  const auto sq0 = create(
+      "sq0", common + ", squelch: {threshold_db: -20, tau: 5e-6, tags: true, "
+                      "trigger_channel: 0}}");
+  const auto sq1 = create(
+      "sq1", common + ", squelch: {threshold_db: -20, tau: 5e-6, tags: true, "
+                      "trigger_channel: 1}}");
+  const auto max = create(
+      "max", common + ", squelch: {threshold_db: -20, tau: 5e-6, tags: true}}");
+  EXPECT_DOUBLE_EQ(sq0.squelch().alpha(),
+                   sdrstream::dsp::alpha_from_tau(5e-6, kRate));
+  EXPECT_DOUBLE_EQ(sq0.squelch().tau(), 5e-6);
+  EXPECT_EQ(sq1.squelch().trigger_channel(), 1u);
+  EXPECT_FALSE(max.squelch().has_trigger_channel());
+  std::map<std::string, std::unique_ptr<RxCollector>> rx;
+  for (const auto *id : {"plain", "sq0", "sq1", "max"}) {
+    const auto &ep = std::string(id) == "plain" ? plain.endpoints(0)
+                     : std::string(id) == "sq0" ? sq0.endpoints(0)
+                     : std::string(id) == "sq1" ? sq1.endpoints(0)
+                                                : max.endpoints(0);
+    rx[id] = std::make_unique<RxCollector>(ep, 8, true, ZMQ_PULL,
+                                           zstd_compression());
+    start(id);
+  }
+  ASSERT_TRUE(call("stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                   "num_samples: " +
+                   std::to_string(kItems) + "}")
+                  .has_ok());
+  for (auto &[id, c] : rx) {
+    ASSERT_TRUE(c->wait_items(kItems)) << id;
+  }
+  const auto in = rx["plain"]->contiguous(0, kItems);
+  ASSERT_TRUE(in);
+  std::map<std::string, size_t> nonzero;
+  for (const auto *id : {"sq0", "sq1", "max"}) {
+    const auto out = rx[id]->contiguous(0, kItems);
+    ASSERT_TRUE(out) << id;
+    // Both lanes of an item are gated together.
+    const auto *o = reinterpret_cast<const uint32_t *>(out->data());
+    const auto *p = reinterpret_cast<const uint32_t *>(in->data());
+    for (size_t i = 0; i < kItems; ++i) {
+      const bool closed = o[2 * i] == 0 && o[2 * i + 1] == 0;
+      ASSERT_TRUE(closed ||
+                  (o[2 * i] == p[2 * i] && o[2 * i + 1] == p[2 * i + 1]))
+          << id << " " << i;
+      nonzero[id] += !closed;
+    }
+  }
+  // Channel 1 lags channel 0 by a sample, so its squelch does too; the
+  // loudest of them opens with channel 0 and closes with channel 1.
+  const auto t0 = squelch_tags(*rx["sq0"]);
+  const auto t1 = squelch_tags(*rx["sq1"]);
+  const auto tm = squelch_tags(*rx["max"]);
+  ASSERT_EQ(t0.size(), t1.size());
+  ASSERT_EQ(t0.size(), tm.size());
+  ASSERT_GE(t0.size(), 2u * 18);
+  for (size_t i = 0; i < t0.size(); ++i) {
+    EXPECT_EQ(t1[i].first, t0[i].first + 1) << i;
+    EXPECT_EQ(t1[i].second, t0[i].second) << i;
+    EXPECT_GE(tm[i].first, t0[i].first) << i;
+    EXPECT_LE(tm[i].first, t1[i].first) << i;
+  }
+
+  std::map<std::string, v1::StreamStats> stats;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  for (;;) {
+    const auto status = core_->status();
+    for (const auto &st : status.streams()) {
+      stats[st.stream_id()] = st.stats();
+    }
+    const bool done = std::all_of(rx.begin(), rx.end(), [&](const auto &e) {
+      return stats[e.first].wire_bytes() == e.second->wire_bytes();
+    });
+    if (done || std::chrono::steady_clock::now() > deadline) {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(stats["plain"].squelch_opens(), 0u);
+  EXPECT_EQ(stats["plain"].squelch_open_items(), 0u);
+  for (const auto *id : {"sq0", "sq1", "max"}) {
+    const auto &st = stats[id];
+    EXPECT_EQ(st.items(), kItems) << id;
+    EXPECT_EQ(st.bytes(), stats["plain"].bytes()) << id;
+    // Mostly closed, the stream compresses to a fraction of the plain one.
+    EXPECT_LT(st.wire_bytes() * 4, stats["plain"].wire_bytes()) << id;
+    const auto sobs = static_cast<uint64_t>(
+        std::count_if(t0.begin(), t0.end(),
+                      [](const auto &t) { return t.second == "squelch_sob"; }));
+    EXPECT_GE(st.squelch_opens(), sobs) << id;
+    EXPECT_LE(st.squelch_opens(), sobs + 1) << id;
+    EXPECT_GE(st.squelch_open_items(), nonzero[id]) << id;
+    EXPECT_LE(st.squelch_open_items(), nonzero[id] + 8) << id;
+  }
+}
+
+TEST_F(RxTest, RestartClosesAnOpenSquelch) {
+  open("rx_mode: MANUAL, " + kOneChannel);
+  const auto cr =
+      create("s", "wire_format: CF32, zmq: {socket: PUSH, tags: true, squelch: "
+                  "{threshold_db: -20, alpha: 0.5, ramp: 2, tags: true}}");
+  RxCollector rx(cr.endpoints(0), 8);
+  const auto burst = [&](size_t n) {
+    ASSERT_TRUE(call("stream_command: {radio_id: r, mode: NUM_SAMPS_AND_DONE, "
+                     "num_samples: " +
+                     std::to_string(n) + "}")
+                    .has_ok());
+  };
+  start("s");
+  burst(5000);
+  ASSERT_TRUE(rx.wait_items(5000));
+  // The tone keeps it open; a restart closes it and it opens again.
+  ASSERT_TRUE(call("stream_stop: {stream_id: s}").has_ok());
+  start("s");
+  burst(5000);
+  ASSERT_TRUE(rx.wait_items(10000));
+  const auto tags = squelch_tags(rx);
+  ASSERT_EQ(tags.size(), 3u);
+  EXPECT_EQ(tags[0], std::make_pair(uint64_t{3}, std::string("squelch_sob")));
+  const auto msgs = rx.messages();
+  uint64_t second = 0;
+  for (const auto &m : msgs) {
+    if (m.n > 0 && m.offset >= 5000) {
+      second = m.offset;
+      break;
+    }
+  }
+  ASSERT_GE(second, 5000u);
+  EXPECT_EQ(tags[1], std::make_pair(second, std::string("squelch_eob")));
+  EXPECT_EQ(tags[2], std::make_pair(second + 3, std::string("squelch_sob")));
+  const auto data = rx.contiguous(second, 3);
+  ASSERT_TRUE(data);
+  EXPECT_EQ(as_cf32(*data)[0], cf(0));
+}
+
+TEST_F(RxTest, SquelchFollowsTheRate) {
+  open(kAdsb + kOneChannel);
+  const auto plain =
+      create("plain", "wire_format: CF32, zmq: {socket: PUSH, tags: true}");
+  // Alpha from tau and a hold in seconds, both recomputed at each rate.
+  const auto sq = create(
+      "sq", "wire_format: CF32, zmq: {socket: PUSH, tags: true, squelch: "
+            "{threshold_db: -20, tau: 1e-5, hold: 2e-5, tags: true}}");
+  EXPECT_DOUBLE_EQ(sq.squelch().alpha(),
+                   sdrstream::dsp::alpha_from_tau(1e-5, kRate));
+  EXPECT_DOUBLE_EQ(sq.squelch().hold(), 2e-5);
+  RxCollector a(plain.endpoints(0), 8);
+  RxCollector b(sq.endpoints(0), 8);
+  start("plain");
+  start("sq");
+  ASSERT_TRUE(b.wait_items(20000));
+  const auto r = call("at: {clock: DEVICE, rel_ns: 20000000}\n"
+                      "radio_configure: {radio_id: r, channels: [{channel: 0, "
+                      "rate: 2e6}]}");
+  ASSERT_TRUE(r.has_configure()) << r.DebugString();
+  ASSERT_TRUE(b.wait([](const auto &msgs) {
+    std::optional<uint64_t> k;
+    uint64_t end = 0;
+    for (const auto &m : msgs) {
+      for (const auto &t : m.tags) {
+        if (t.key == "rx_rate" && t.value.d() == 2e6 && !k) {
+          k = t.offset;
+        }
+      }
+      end = m.offset + m.n;
+    }
+    return k && end > *k + 40000;
+  }));
+  ASSERT_TRUE(call("stream_stop: {stream_id: sq}").has_ok());
+  const auto msgs = b.messages();
+  const auto first = msgs.front().offset;
+  const auto last = msgs.back().offset + msgs.back().n;
+  ASSERT_TRUE(a.wait_items(last));
+  const auto in = a.contiguous(first, last - first);
+  const auto out = b.contiguous(first, last - first);
+  ASSERT_TRUE(in && out);
+  const auto rates = b.tags("rx_rate");
+  const auto faster =
+      std::find_if(rates.begin(), rates.end(),
+                   [](const auto &t) { return t.value.d() == 2e6; });
+  ASSERT_NE(faster, rates.end());
+  const uint64_t k = faster->offset;
+  EXPECT_DOUBLE_EQ(rates.front().value.d(), kRate);
+
+  auto samples = as_cf32(*in);
+  sdrstream::dsp::PowerSquelch squelch(
+      {.threshold_db = -20,
+       .alpha = sdrstream::dsp::alpha_from_tau(1e-5, kRate),
+       .hold = 20});
+  std::vector<sdrstream::dsp::Edge> edges;
+  std::vector<std::pair<uint64_t, std::string>> want;
+  const auto run = [&](size_t from, size_t to) {
+    edges.clear();
+    std::vector<void *> ptrs{samples.data() + from};
+    squelch.process(v1::CF32, ptrs, to - from, std::nullopt, edges);
+    for (const auto &e : edges) {
+      want.emplace_back(first + from + e.index,
+                        e.kind == sdrstream::dsp::Edge::SOB ? "squelch_sob"
+                                                            : "squelch_eob");
+    }
+  };
+  run(0, k - first);
+  squelch.set_alpha(sdrstream::dsp::alpha_from_tau(1e-5, 2e6));
+  squelch.set_hold(40);
+  run(k - first, samples.size());
+  EXPECT_TRUE(as_cf32(*out) == samples);
+  // Messages sent as the stream stopped may arrive after those compared.
+  auto got = squelch_tags(b);
+  std::erase_if(got, [&](const auto &t) { return t.first >= last; });
+  EXPECT_EQ(got, want);
+  EXPECT_GT(want.size(), 20u);
+}
+
+TEST_F(RxTest, InvalidSquelchIsRejected) {
+  open(kTwoChannels);
+  const auto bad = [&](const std::string &squelch) {
+    return error("stream_create: {stream_id: x, radio_id: r, channels: [0], "
+                 "zmq: {squelch: {" +
+                 squelch + "}}}");
+  };
+  EXPECT_EQ(bad("threshold_db: .nan, alpha: 0.1"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("threshold_db: .inf, alpha: 0.1"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: 1.5"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: -0.5"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: 0"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("tau: -1"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: 0.1, hold: -1"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: 0.1, ramp: 2000000"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(bad("alpha: 0.1, trigger_channel: 1"), v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX, "
+                  "zmq: {squelch: {alpha: 0.1}}}"),
+            v1::Error::UNSUPPORTED);
+  EXPECT_EQ(core_->status().streams_size(), 0);
+  const auto ok = create("ok", "channels: [0, 1], zmq: {squelch: {alpha: 1, "
+                               "trigger_channel: 1}}");
+  EXPECT_EQ(ok.squelch().trigger_channel(), 1u);
+  EXPECT_DOUBLE_EQ(ok.squelch().alpha(), 1.0);
 }
 
 TEST_F(RxTest, DeviceTimedTuneTagsTheSampleWhereItTookEffect) {

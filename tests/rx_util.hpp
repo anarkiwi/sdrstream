@@ -33,8 +33,9 @@ struct RxMessage {
 class RxCollector {
 public:
   RxCollector(std::string endpoint, size_t item_size, bool tags = true,
-              int type = ZMQ_PULL)
-      : item_size_(item_size), tags_(tags), socket_(ctx_, type) {
+              int type = ZMQ_PULL, const v1::Compression &compression = {})
+      : item_size_(item_size), tags_(tags), codec_(compression),
+        socket_(ctx_, type) {
     const auto wildcard = endpoint.find("0.0.0.0");
     if (wildcard != std::string::npos) {
       endpoint.replace(wildcard, 7, "127.0.0.1");
@@ -112,6 +113,11 @@ public:
     std::lock_guard lock(m_);
     return items_;
   }
+  // Bytes received on the socket, before decompression.
+  size_t wire_bytes() {
+    std::lock_guard lock(m_);
+    return wire_bytes_;
+  }
   std::vector<wire::Tag> tags(const std::string &key = {}) {
     std::lock_guard lock(m_);
     std::vector<wire::Tag> out;
@@ -155,7 +161,8 @@ private:
         continue;
       }
       const auto decoded = wire::decode_message(
-          std::string_view(static_cast<const char *>(msg.data()), msg.size()),
+          codec_.decompress(std::string_view(
+              static_cast<const char *>(msg.data()), msg.size())),
           tags_);
       RxMessage m;
       m.offset = decoded.offset;
@@ -167,6 +174,7 @@ private:
         m.offset = items_;
       }
       items_ += m.n;
+      wire_bytes_ += msg.size();
       msgs_.push_back(std::move(m));
       cv_.notify_all();
     }
@@ -174,6 +182,7 @@ private:
 
   size_t item_size_;
   bool tags_;
+  wire::Codec codec_;
   zmq::context_t ctx_;
   zmq::socket_t socket_;
   std::atomic<bool> stop_{false};
@@ -181,6 +190,7 @@ private:
   std::condition_variable cv_;
   std::vector<RxMessage> msgs_;
   size_t items_ = 0;
+  size_t wire_bytes_ = 0;
   std::thread thread_;
 };
 

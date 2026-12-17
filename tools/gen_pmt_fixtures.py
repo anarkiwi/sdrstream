@@ -60,6 +60,7 @@ def pmt_cases():
             }
         ),
         "dict_one": make_dict({"a": pmt.from_double(3.0)}),
+        "tuple_nil": pmt.make_tuple(pmt.PMT_NIL, pmt.from_long(1)),
         "list": pmt.list3(pmt.from_long(1), pmt.intern("b"), pmt.PMT_F),
         "pair": pmt.cons(pmt.intern("a"), pmt.from_long(2)),
         "pmt_vector": pmt.make_vector(2, pmt.from_long(7)),
@@ -111,8 +112,13 @@ def message_cases():
         ),
         gr.python_to_tag((2, pmt.intern("rx_freq"), pmt.from_double(1.0e9), pmt.PMT_F)),
     ]
+    squelch = [
+        gr.python_to_tag((1, pmt.intern("squelch_sob"), pmt.PMT_NIL, pmt.PMT_F)),
+        gr.python_to_tag((3, pmt.intern("squelch_eob"), pmt.PMT_NIL, pmt.PMT_F)),
+    ]
     return {
         "msg_tags": capture_messages(data, tags, True),
+        "msg_squelch": capture_messages(data, squelch, True),
         "msg_notags": capture_messages(data, [], True),
         "msg_raw": capture_messages(data, [], False),
     }

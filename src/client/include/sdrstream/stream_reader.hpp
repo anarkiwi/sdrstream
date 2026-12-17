@@ -47,6 +47,8 @@ struct StreamReaderConfig {
   // format.
   v1::SampleFormat output_format = v1::FORMAT_UNSPECIFIED;
   int rcvhwm = -1; // zmq receive high water mark; negative keeps the default
+  // As the stream was created with (StreamCreateReply.compression).
+  v1::Compression compression;
 };
 
 // Reads a stream from sdrstreamd (or any GNU Radio zeromq sink), with
@@ -76,6 +78,10 @@ public:
   size_t output_sample_size() const;
   // Samples discarded because they arrived on only some channels.
   uint64_t dropped() const;
+  // Bytes of the messages received on every socket, as sent (compressed)
+  // and as decompressed.
+  uint64_t wire_bytes() const;
+  uint64_t message_bytes() const;
 
 private:
   struct Impl;

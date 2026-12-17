@@ -50,6 +50,19 @@ TEST(Message, EncodeMatchesGnuRadio) {
   EXPECT_EQ(encode_message(0, tags, golden_items(), false), gold("msg_raw"));
 }
 
+TEST(Message, SquelchTagsMatchGnuRadio) {
+  const std::vector<Tag> tags = {{1, std::string(SQUELCH_SOB), Nil()},
+                                 {3, std::string(SQUELCH_EOB), Nil()}};
+  EXPECT_EQ(encode_message(0, tags, golden_items(), true), gold("msg_squelch"));
+  const Message m = decode_message(gold("msg_squelch"), true);
+  ASSERT_EQ(m.tags.size(), 2u);
+  for (size_t i = 0; i < tags.size(); ++i) {
+    EXPECT_EQ(m.tags[i].offset, tags[i].offset);
+    EXPECT_EQ(m.tags[i].key, tags[i].key);
+    EXPECT_TRUE(m.tags[i].value.has_nil());
+  }
+}
+
 TEST(Message, DecodeWithoutHeader) {
   Message m = decode_message(gold("msg_raw"), false);
   EXPECT_EQ(m.offset, 0u);

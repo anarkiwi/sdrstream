@@ -8,15 +8,18 @@
 #include <CLI/CLI.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace sdrstream::ctl {
 
-// A number with an optional SI suffix: 1090e6, 1090M, 2.4M, 100k, 1G.
+// A number with an optional SI suffix: 1090e6, 1090M, 2.4M, 100k, 1G, 5u.
 double parse_number(const std::string &text);
 // cf32, cs16, cs8 or cu8, any case.
 v1::SampleFormat parse_format(const std::string &text);
+// none, zstd or zstd:LEVEL.
+v1::Compression parse_compression(const std::string &text);
 // soapy or uhd, any case.
 v1::Backend parse_backend(const std::string &text);
 // rx or tx, any case.
@@ -71,6 +74,25 @@ v1::RadioConfigure to_configure(const v1::RadioOpen &open);
 std::vector<uint32_t> radio_channels(const v1::RadioOpen &open,
                                      const RadioOptions &o);
 
+// The squelch flags of rx and stream create.
+struct SquelchOptions {
+  std::string threshold; // dBFS; empty: no squelch
+  std::string alpha;
+  std::string tau; // seconds
+  uint32_t ramp = 0;
+  std::string hold; // seconds
+  bool tags = true;
+  std::string channel;
+};
+
+// Adds --squelch, --squelch-alpha, --squelch-tau, --squelch-ramp,
+// --squelch-hold, --squelch-tags/--no-squelch-tags and --squelch-channel.
+void add_squelch_options(CLI::App *cmd, SquelchOptions &o);
+
+// The squelch the flags ask for, or none without --squelch. Alpha is GNU
+// Radio's default unless --squelch-alpha or --squelch-tau gives it.
+std::optional<v1::Squelch> parse_squelch(const SquelchOptions &o);
+
 // stream create's flags.
 struct StreamOptions {
   std::string stream_id;
@@ -85,6 +107,8 @@ struct StreamOptions {
   bool tags = false;
   uint32_t hwm = 0;
   uint32_t items_per_message = 0;
+  std::string compress;
+  SquelchOptions squelch;
   std::string rtltcp;
   bool allow_control = false;
   uint32_t tuner_type = 0;

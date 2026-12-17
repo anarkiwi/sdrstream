@@ -437,9 +437,17 @@ TEST_F(TxTest, StreamErrors) {
   EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX, "
                   "channels: [0], zmq: {endpoints: ['bogus://x']}}"),
             v1::Error::INVALID_ARGUMENT);
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX, "
+                  "zmq: {compression: {codec: ZSTD}}}"),
+            v1::Error::UNSUPPORTED);
+  EXPECT_EQ(error("stream_create: {stream_id: x, radio_id: r, direction: TX, "
+                  "zmq: {compression: {level: 3}}}"),
+            v1::Error::INVALID_ARGUMENT);
   // Without channels, a stream takes the open streamer's channels.
-  const auto zero = create("zero", "zmq: {tags: true}");
+  const auto zero =
+      create("zero", "zmq: {tags: true, compression: {codec: NONE}}");
   EXPECT_EQ(zero.endpoints_size(), 1);
+  EXPECT_EQ(zero.compression().codec(), v1::Compression::NONE);
   EXPECT_EQ(error("stream_create: {stream_id: zero, radio_id: r, direction: "
                   "TX}"),
             v1::Error::ALREADY_EXISTS);

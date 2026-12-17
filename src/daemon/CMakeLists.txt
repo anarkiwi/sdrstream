@@ -27,8 +27,9 @@ target_compile_definitions(sdrstreamd_core
 target_link_libraries(
   sdrstreamd_core
   PRIVATE sdrstream_streams
-  PUBLIC sdrstream_common sdrstream_proto sdrstream_wire gRPC::grpc++ SoapySDR
-         UHD::uhd PkgConfig::ZMQ spdlog::spdlog Threads::Threads)
+  PUBLIC sdrstream_common sdrstream_dsp sdrstream_proto sdrstream_wire
+         gRPC::grpc++ SoapySDR UHD::uhd PkgConfig::ZMQ spdlog::spdlog
+         Threads::Threads)
 target_include_directories(sdrstreamd_core PRIVATE ${CPPZMQ_INCLUDE_DIR})
 target_link_libraries(sdrstreamd_core PRIVATE PkgConfig::RTLSDR)
 

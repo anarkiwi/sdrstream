@@ -308,7 +308,7 @@ applied through the same paths when the stream allows control.
 
 | transport | direction | format |
 |---|---|---|
-| ZeroMQ PUB / PUSH | RX | GNU Radio `zeromq` sink framing; with `tags`, the pass_tags header and PMT-serialized tags before each message |
+| ZeroMQ PUB / PUSH | RX | GNU Radio `zeromq` sink framing; with `tags`, the pass_tags header and PMT-serialized tags before each message; optionally each message zstd-compressed |
 | ZeroMQ SUB / PULL | TX | the same framing from a GNU Radio sink; honours `tx_time`, `tx_sob`, `tx_eob` |
 | rtl_tcp | RX | `RTL0` header, CU8 samples, 5-byte client commands |
 
@@ -325,6 +325,8 @@ Tags on RX streams:
 | `rx_eob` | bool | the last sample of a burst |
 | `rx_error` | dict `{kind, time}` | the first sample after the error, with the `rx_time` that follows it |
 | `sdrstream_marker` | uint64 | where a `mark_streams` barrier was reached |
+| `squelch_sob` | nil | with a squelch, the item after the one where it is fully open |
+| `squelch_eob` | nil | with a squelch, the first item it outputs closed |
 | request `tags` | as given | where that command took effect |
 
 A radio has one reader thread for its receive streamer. It counts items from
@@ -356,6 +358,87 @@ Each tag is sent once.
 BurstMeta{sob, eob, time_ns, tags})` converts from the caller's format, puts
 `tx_time` and `tx_sob` on the first sample and `tx_eob` on the last, and
 blocks up to a timeout when the socket's high water mark is reached.
+
+### Compression
+
+`ZmqTransport.compression` (`{codec: ZSTD, level: N}`) compresses a receive
+stream losslessly; without it messages are exactly as above, for GNU Radio.
+Each message, as it would be sent uncompressed (pass_tags header and tags,
+then items), becomes one zstd frame with its content size in the frame
+header. Frames are independent: no dictionary or state carries between
+messages, so a PUB late joiner, a dropped message or a reconnect costs
+nothing more than the message itself. Level 0 is zstd's level 1; negative
+levels trade ratio for speed. Each stream compresses in its sender thread,
+never in the radio's reader thread, with a reusable context.
+
+`StreamCreateReply.compression` is the compression applied, level
+resolved; a server that does not know the field returns it unset and sends
+uncompressed, so clients read with the reply's value. Compression on a
+transmit stream is `UNSUPPORTED`; a level outside zstd's range, or a level
+without a codec, `INVALID_ARGUMENT`. rtl_tcp is never compressed.
+`StreamStats.bytes` counts item bytes; `wire_bytes` counts bytes sent on
+the sockets, after compression. `StreamReaderConfig.compression` makes
+`libsdrstream-client` decompress, rejecting frames that are malformed, lack
+a content size or exceed 256 MiB; `StreamReader::wire_bytes()` and
+`message_bytes()` count what it received before and after decompression.
+How much a stream compresses depends on the signal: noise in the low bits
+of wide formats compresses little, quiet or narrowband signals in `cs16`
+or `cf32` much more.
+
+### Squelch
+
+`ZmqTransport.squelch` gates a receive stream as GNU Radio's
+`analog.pwr_squelch_cc` does with `gate` off: samples are sent while the
+squelch is open and replaced by the format's zero (`cu8`: 127) while it is
+closed, so offsets and rates are unchanged and long closed stretches
+compress to almost nothing. It is `sdrstream_dsp`'s `PowerSquelch`, using
+VOLK, and matches GNU Radio sample for sample and tag for tag:
+
+| field | meaning |
+|---|---|
+| `threshold_db` | open when the filtered power reaches this, dBFS (`\|x\|^2`, full scale 1) |
+| `alpha` | power filter `y = alpha \|x\|^2 + (1 - alpha) y`, in (0, 1]; 0 takes it from `tau` |
+| `tau` | the filter's time constant, seconds: `alpha = 1 - exp(-1 / (tau rate))` |
+| `ramp` | raised-cosine attack and decay, samples; 0 opens and closes abruptly |
+| `hold` | seconds kept open after the power falls below the threshold, restarted whenever it reaches it again; 0 closes at once, as GNU Radio |
+| `tags` | `squelch_sob` and `squelch_eob` tags |
+| `trigger_channel` | the radio channel whose power opens it; unset, the largest power of the stream's channels at each sample |
+
+Each stream's sender thread gates every channel of a chunk identically in
+the wire format, before interleaving and compression; the radio's reader
+thread is not involved. Tags are placed as GNU Radio places them, valued
+PMT_NIL (`Value.nil`): `squelch_sob` on the item after the squelch becomes
+fully open (after the ramp; so the opening item, and a ramp's items,
+precede it) and `squelch_eob` on the first item output closed. Without a
+ramp, a squelch that closes on the item after it opened puts both on that
+item. They go to every endpoint of the stream, and need `ZmqTransport.tags`
+to be sent.
+
+`tau` and `hold` are converted to samples at the rate of the reference
+channel (the trigger channel, else the first): at creation, and again
+wherever its rate changes (`rx_rate`), keeping the filtered power and
+state. `StreamCreateReply.squelch` is the squelch as applied, `alpha`
+resolved at the rate when it was created. Starting the stream (and so
+restarting it after a stop) resets the squelch to muted with zero power;
+if a `squelch_sob` was sent without its `squelch_eob`, the first item after
+the start carries the `squelch_eob`, so they always pair. Chunks dropped
+for a full queue leave the state as it was, as GNU Radio would see samples
+lost before it. `StreamStats.squelch_open_items` counts items passed with a
+non-zero gain (ramps included) and `squelch_opens` the times it began to
+open.
+
+A squelch on a transmit stream is `UNSUPPORTED`; a non-finite threshold,
+`alpha` outside [0, 1], `alpha` 0 without a positive `tau`, a negative
+`hold`, a `ramp` over 2^20 or a `trigger_channel` that is not a stream
+channel `INVALID_ARGUMENT`; `tau` without a known rate
+`FAILED_PRECONDITION`. rtl_tcp streams have none.
+
+For ADS-B (Mode S frames of 8 us preamble and 112 us of pulse position
+data), an envelope to start from is a threshold some dB above the noise
+floor, a time constant around a pulse (`--squelch-tau 1u`), and a hold
+longer than the longest gap between a frame's pulses (2 us, in the
+preamble), e.g. `--squelch-hold 5u`, so that each frame passes whole and
+little else does.
 
 ### Transmit
 
@@ -459,7 +542,7 @@ so they are released however the command ends.
 | `radio close\|info -r ID` | |
 | `tune -r ID FREQ [--channel N] [--at WHEN]` | |
 | `time get\|set -r ID` | device time; `set now --pps` at the next PPS |
-| `stream create ID -r RADIO [--format] [--channels] [--layout] [--socket] [--endpoint] [--tags] \| [--rtltcp HOST:PORT --allow-control]` | |
+| `stream create ID -r RADIO [--format] [--channels] [--layout] [--socket] [--endpoint] [--tags] [--compress] [--squelch ...] \| [--rtltcp HOST:PORT --allow-control]` | |
 | `stream start\|stop\|delete ID` | |
 | `seq run FILE` | a YAML `Sequence`; prints its reply and progress |
 | `pending list`, `pending cancel ID` | timed commands and sequences |
@@ -470,13 +553,14 @@ Overrides: `-r/--radio`, `--backend soapy|uhd`, `--driver-args`,
 `--host-format`, `--freq`,
 `--rate`, `--gain`, `--bandwidth`, `--antenna`, `--setting key=value`, and
 `--channel` (`--channels` for `rx`) choosing the channels they apply to.
-Numbers take SI suffixes (`1090M`, `2.4M`, `100k`). `--at` is `+SECONDS`
+Numbers take SI suffixes (`1090M`, `2.4M`, `100k`, `5u`). `--at` is `+SECONDS`
 (relative, device clock), `SECONDS` since the epoch (host clock) or `pps`;
 `--clock host|device` overrides.
 
 `rx` flags: `--format cf32|cs16|cs8|cu8`, `-o BASE|-` (`--raw` for a raw
 file), `--duration SECONDS` or `--nsamples N`, `--start-at +SECONDS|EPOCH`,
 `--data ENDPOINT`, `--socket push|pub`, `--tags/--no-tags`,
+`--compress none|zstd[:LEVEL]` (default none), the squelch flags below,
 `--description`, `--author`, `-q`, `--stall-timeout SECONDS` (default 10),
 `--retry N|forever` (default 0), `--retry-delay SECONDS` (default 1),
 `--retry-max-delay SECONDS` (default 30). It opens the radio, creates a tagged
@@ -486,12 +570,22 @@ ZeroMQ PUSH stream and reads it with `libsdrstream-client`. With
 radio has timed streams, else host scheduled. The data endpoint is
 `ipc://` beside the server's socket for a `unix:` server, else
 `tcp://*:0` reached at the server's host; `--data tcp://HOST:PORT` binds
-`tcp://*:PORT` on the server and connects to `HOST:PORT`. A progress line on
-stderr shows samples, rate, errors, drops, elapsed and remaining time; the
-rate counts from the first sample received, and reads `waiting` before it
-(e.g. until a timed start). When
+`tcp://*:PORT` on the server and connects to `HOST:PORT`. `--compress`
+asks for a compressed stream and reads it with the compression the server
+applied. A progress line on stderr shows samples, rate, errors, drops,
+the data rate on the wire (Mbps), the compression ratio when compressing,
+the fraction of samples the squelch passed (from its tags) when squelching,
+elapsed and remaining time; the rates count from the first sample
+received, and read `waiting` before it (e.g. until a timed start). When
 the reader of `-o -` exits, or on Ctrl-C, `rx` finishes the recording and
 exits 0.
+
+Squelch flags, for `rx` and `stream create`: `--squelch DB` enables it with
+that threshold (write negative values `--squelch=-40`, or after `--squelch`
+as their own argument), `--squelch-alpha A` (default 1e-4, GNU Radio's) or
+`--squelch-tau SECONDS`, `--squelch-ramp SAMPLES`, `--squelch-hold
+SECONDS`, `--squelch-tags/--no-squelch-tags` (default on) and
+`--squelch-channel N`. The others without `--squelch` are an error.
 
 An attempt fails when the server cannot be reached or the session ends,
 the radio cannot be opened or its stream made or started, the server
@@ -712,13 +806,17 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 
 ## Testing
 
-- Unit tests (GoogleTest): framing and PMT encoding, rtl_tcp, format
-  conversion, scheduler, sequences, config parsing, SigMF, channel
+- Unit tests (GoogleTest): framing and PMT encoding, zstd message
+  compression (round trips, independent frames, malformed frames), the
+  power squelch against GNU Radio fixtures in every format, rtl_tcp,
+  format conversion, scheduler, sequences, config parsing, SigMF, channel
   realignment.
 - End to end against `soapy_sim`: sessions over TCP and the Unix socket,
   `rx`/`tx` with SigMF round trips, timed and chained bursts, ordering and
   barriers, driver access and restore, session cleanup, the synchronized
-  two-channel start. Transmit streams: the sim's capture holds exactly the
+  two-channel start, compressed and uncompressed streams of one radio
+  carrying the same samples and tags, squelched streams gating a plain
+  stream's samples per channel, across rate changes and restarts. Transmit streams: the sim's capture holds exactly the
   samples sent, timed bursts start at their device time, late bursts and
   underflows are reported, one and two channels, wire format conversion,
   SUB and connect, stop and delete. `tx`: SigMF of every datatype, repeats,
@@ -745,8 +843,10 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
 - Compatibility: GNU Radio's ZeroMQ source decoding sdrstream streams with
   tags, sdrstream decoding a GNU Radio ZeroMQ sink, a GNU Radio flowgraph's
   tagged bursts (`tx_sob`, `tx_time`, `tx_eob`) through a `push_sink` to a
-  transmit stream, gr-osmosdr's rtl_tcp source, dump1090 reading from
-  `sdrstreamctl rx`.
+  transmit stream, squelched streams matching GNU Radio's
+  `pwr_squelch_cc` on a plain stream sample for sample and tag for tag,
+  gr-osmosdr's rtl_tcp source, dump1090 reading from `sdrstreamctl rx`,
+  plain or squelched and compressed.
 - Coverage above 85% (gcovr); clang-format LLVM.
 - Hardware: `tools/hw-check.sh` runs `tests/hardware` against an attached
   radio, per backend: enumeration, SigMF capture with no errors or drops

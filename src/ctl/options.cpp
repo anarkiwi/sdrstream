@@ -2,6 +2,7 @@
 
 #include "commands.hpp"
 #include "sdrstream/common/yaml_proto.hpp"
+#include "sdrstream/wire/wire.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -73,6 +74,9 @@ double parse_number(const std::string &text) {
     case 'G':
       scale = 1e9;
       break;
+    case 'u':
+      scale = 1e-6;
+      break;
     default:
       break;
     }
@@ -87,6 +91,68 @@ double parse_number(const std::string &text) {
     throw UsageError("not a number: '" + text + "'");
   }
   return v * scale;
+}
+
+v1::Compression parse_compression(const std::string &text) {
+  try {
+    return wire::parse_compression(lower(text));
+  } catch (const std::invalid_argument &e) {
+    throw UsageError(e.what());
+  }
+}
+
+void add_squelch_options(CLI::App *cmd, SquelchOptions &o) {
+  cmd->add_option("--squelch", o.threshold,
+                  "Power squelch threshold, dBFS (e.g. --squelch=-40): "
+                  "closed samples are sent as zero, as GNU Radio's "
+                  "pwr_squelch_cc");
+  cmd->add_option("--squelch-alpha", o.alpha,
+                  "Squelch power filter gain in (0, 1] (default 1e-4)");
+  cmd->add_option("--squelch-tau", o.tau,
+                  "Squelch power filter time constant, seconds (e.g. 5u), "
+                  "instead of --squelch-alpha");
+  cmd->add_option("--squelch-ramp", o.ramp,
+                  "Squelch raised-cosine edge, samples");
+  cmd->add_option("--squelch-hold", o.hold,
+                  "Seconds the squelch stays open after the power falls");
+  cmd->add_flag("--squelch-tags,!--no-squelch-tags", o.tags,
+                "squelch_sob / squelch_eob tags (default on)");
+  cmd->add_option("--squelch-channel", o.channel,
+                  "Channel whose power opens the squelch (default the "
+                  "loudest)");
+}
+
+std::optional<v1::Squelch> parse_squelch(const SquelchOptions &o) {
+  if (o.threshold.empty()) {
+    if (!o.alpha.empty() || !o.tau.empty() || o.ramp != 0 || !o.hold.empty() ||
+        !o.channel.empty()) {
+      throw UsageError("--squelch-* options need --squelch");
+    }
+    return std::nullopt;
+  }
+  if (!o.alpha.empty() && !o.tau.empty()) {
+    throw UsageError("--squelch-alpha and --squelch-tau are exclusive");
+  }
+  v1::Squelch s;
+  s.set_threshold_db(parse_number(o.threshold));
+  if (!o.tau.empty()) {
+    s.set_tau(parse_number(o.tau));
+  } else {
+    s.set_alpha(o.alpha.empty() ? 1e-4 : parse_number(o.alpha));
+  }
+  s.set_ramp(o.ramp);
+  if (!o.hold.empty()) {
+    s.set_hold(parse_number(o.hold));
+  }
+  s.set_tags(o.tags);
+  if (!o.channel.empty()) {
+    const auto ch = parse_uint(o.channel);
+    if (ch > UINT32_MAX) {
+      throw UsageError("not a channel: '" + o.channel + "'");
+    }
+    s.set_trigger_channel(static_cast<uint32_t>(ch));
+  }
+  return s;
 }
 
 v1::SampleFormat parse_format(const std::string &text) {

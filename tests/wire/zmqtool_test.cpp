@@ -20,6 +20,7 @@ using wire::C;
 using wire::D;
 using wire::dict;
 using wire::I;
+using wire::Nil;
 using wire::Raw;
 using wire::S;
 using wire::tuple;
@@ -159,7 +160,32 @@ TEST_F(ZmqTool, PubWaitsForSubscriber) {
   EXPECT_TRUE(msgs[1]["tags"].empty());
 }
 
+TEST_F(ZmqTool, CompressedPushToPull) {
+  auto sub = std::async(std::launch::async, [&] {
+    return tool({"sub", endpoint(), "--socket", "pull", "--bind", "--tags",
+                 "--format", "cs8", "--count", "3", "--compress", "zstd",
+                 "--output", path("payload")});
+  });
+  ASSERT_TRUE(bound());
+  Result p = tool({"pub", endpoint(), "--socket", "push", "--connect", "--tags",
+                   "--format", "cs8", "--items", "300", "--compress", "zstd:7",
+                   "--tag", "10:rx_freq:double:2.5e9"});
+  EXPECT_EQ(p.code, 0) << p.err;
+  Result s = sub.get();
+  EXPECT_EQ(s.code, 0) << s.err;
+  auto msgs = lines(s.out);
+  ASSERT_EQ(msgs.size(), 3u);
+  EXPECT_EQ(msgs[2]["offset"], 200);
+  EXPECT_EQ(msgs[2]["n"], 100);
+  EXPECT_EQ(msgs[0]["tags"][0]["offset"], 10);
+  std::ifstream in(path("payload"), std::ios::binary);
+  std::string got((std::istreambuf_iterator<char>(in)), {});
+  EXPECT_EQ(got, pattern(v1::CS8, 0, 300));
+}
+
 TEST_F(ZmqTool, Failures) {
+  EXPECT_EQ(tool({"pub", endpoint(), "--compress", "lz4"}).code, 2);
+  EXPECT_EQ(tool({"sub", endpoint(), "--compress", "zstd:0"}).code, 2);
   EXPECT_EQ(tool({"pub", endpoint(), "--wait-subscriber-ms", "50"}).code, 1);
   EXPECT_EQ(
       tool({"sub", endpoint(), "--count", "1", "--timeout-ms", "50"}).code, 1);
@@ -196,9 +222,10 @@ TEST(Json, RoundTrip) {
   for (const auto &v :
        {B(true), I(-3), U(18446744073709551615ull), D(0.25), S("x"),
         Raw(std::string("\x00\xff", 2)), C(1, -2), tuple({I(1), tuple({})}),
-        dict({{"a", S("b")}, {"n", v1::Value()}}), v1::Value()}) {
+        dict({{"a", S("b")}, {"n", Nil()}}), Nil()}) {
     EXPECT_PRED2(wire::same, from_json(to_json(v)), v) << to_json(v).dump();
   }
+  EXPECT_EQ(to_json(v1::Value()), to_json(Nil()));
   EXPECT_THROW(from_json(json::parse(R"({"type":"f32","value":1})")),
                std::invalid_argument);
   EXPECT_THROW(from_json(json::parse(R"({"type":"raw","value":"abc"})")),

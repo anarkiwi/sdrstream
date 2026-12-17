@@ -1,6 +1,7 @@
 #include "sdrstreamd/core.hpp"
 
 #include "sdrstream/common/time.hpp"
+#include "sdrstream/wire/wire.hpp"
 #include "sdrstreamd/rtltcp.hpp"
 #include "sdrstreamd/rtltcp_stream.hpp"
 #include "sdrstreamd/rx_path.hpp"
@@ -23,7 +24,26 @@
 
 namespace sdrstreamd {
 
+namespace wire = sdrstream::wire;
 using sdrstream::host_now_ns;
+
+namespace {
+
+// The stream's compression as applied; only receive streams compress.
+v1::Compression stream_compression(const v1::StreamCreate &cmd) {
+  const auto &c = cmd.zmq().compression();
+  if (cmd.direction() == v1::TX && wire::compressed(c)) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "transmit streams take uncompressed samples");
+  }
+  try {
+    return wire::resolve_compression(c);
+  } catch (const std::invalid_argument &e) {
+    throw CommandError(v1::Error::INVALID_ARGUMENT, e.what());
+  }
+}
+
+} // namespace
 
 struct Restore {
   std::weak_ptr<Radio> radio;
@@ -952,6 +972,7 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   if (cmd.direction() == v1::TX) {
     return stream_create_tx(ctx, radio, cmd);
   }
+  const auto compression = stream_compression(cmd);
   const bool rtl = cmd.transport_case() == v1::StreamCreate::kRtltcp;
   if (rtl) {
     if (cmd.channels_size() > 1) {
@@ -982,6 +1003,9 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   if (std::set<uint32_t>(chans.begin(), chans.end()).size() != chans.size()) {
     throw CommandError(v1::Error::INVALID_ARGUMENT, "stream channels repeat");
   }
+  if (cmd.zmq().has_squelch()) {
+    check_squelch(cmd.zmq().squelch(), chans);
+  }
   bool missing = false;
   for (const auto ch : chans) {
     missing |= all.insert(ch).second;
@@ -1003,13 +1027,25 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   }
   std::shared_ptr<DataStream> stream;
   std::shared_ptr<RxSink> sink;
+  std::optional<v1::Squelch> squelch;
   if (rtl) {
     auto s = make_rtltcp(radio, cmd, chans.front());
     stream = s;
     sink = s;
   } else {
-    auto s = std::make_shared<RxStream>(cmd, chans, streamer.format,
-                                        rx->offset(), options_.ipc_access);
+    // The squelch's reference channel: its trigger channel, else the first.
+    const auto &sq = cmd.zmq().squelch();
+    const uint32_t ref =
+        sq.has_trigger_channel() ? sq.trigger_channel() : chans.front();
+    double rate = 0;
+    for (size_t i = 0; i < streamer.channels.size(); ++i) {
+      if (streamer.channels[i] == ref && i < streamer.rate.size()) {
+        rate = streamer.rate[i];
+      }
+    }
+    auto s = std::make_shared<RxStream>(
+        cmd, chans, streamer.format, rx->offset(), options_.ipc_access, rate);
+    squelch = s->squelch();
     stream = s;
     sink = s;
   }
@@ -1039,6 +1075,12 @@ v1::StreamCreateReply Core::stream_create(const Ctx &ctx,
   }
   reply.set_max_packet_samples(static_cast<uint32_t>(streamer.mtu));
   reply.set_item_size(stream->item_size());
+  if (!rtl) {
+    *reply.mutable_compression() = compression;
+  }
+  if (squelch) {
+    *reply.mutable_squelch() = *squelch;
+  }
   return reply;
 }
 
@@ -1090,6 +1132,11 @@ Core::stream_create_tx(const Ctx &ctx, const std::shared_ptr<Radio> &radio,
     throw CommandError(v1::Error::INVALID_ARGUMENT,
                        "transmit streams take samples over ZeroMQ");
   }
+  const auto compression = stream_compression(cmd);
+  if (cmd.zmq().has_squelch()) {
+    throw CommandError(v1::Error::UNSUPPORTED,
+                       "transmit streams take no squelch");
+  }
   auto *tx = radio->device->tx_path();
   if (!tx) {
     throw CommandError(v1::Error::UNSUPPORTED,
@@ -1136,6 +1183,7 @@ Core::stream_create_tx(const Ctx &ctx, const std::shared_ptr<Radio> &radio,
   }
   reply.set_max_packet_samples(static_cast<uint32_t>(streamer.mtu));
   reply.set_item_size(stream->item_size());
+  *reply.mutable_compression() = compression;
   return reply;
 }
 
