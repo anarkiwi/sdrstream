@@ -31,8 +31,10 @@ struct SquelchConfig {
 
 inline constexpr unsigned MAX_RAMP = 1u << 20;
 
-// A squelch_sob (first open sample) or squelch_eob (first closed sample)
-// event, at the item index GNU Radio tags, relative to the process() call.
+// Where GNU Radio tags squelch_sob (the item after the one where the squelch
+// is fully open) and squelch_eob (the first item output closed), relative to
+// the process() call. Both fall on the same item when, without a ramp, the
+// squelch closes on the item after it opened.
 struct Edge {
   enum Kind { SOB, EOB };
   size_t index = 0;
@@ -54,8 +56,8 @@ public:
   // Every channel is gated identically: closed samples become the format's
   // zero (CU8: 127), ramp samples are scaled by the envelope and open
   // samples are left untouched. Edges are appended in index order. Throws
-  // std::invalid_argument for an unsupported format, no channels or a
-  // trigger_channel out of range; the state is unchanged.
+  // std::invalid_argument for an unsupported format, no channels, a null
+  // channel or a trigger_channel out of range; the state is unchanged.
   void process(v1::SampleFormat format, std::span<void *const> channels,
                size_t n, std::optional<size_t> trigger_channel,
                std::vector<Edge> &edges);
