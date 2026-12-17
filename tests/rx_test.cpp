@@ -648,7 +648,10 @@ TEST_F(RxTest, SquelchFollowsTheRate) {
   squelch.set_hold(40);
   run(k - first, samples.size());
   EXPECT_TRUE(as_cf32(*out) == samples);
-  EXPECT_EQ(squelch_tags(b), want);
+  // Messages sent as the stream stopped may arrive after those compared.
+  auto got = squelch_tags(b);
+  std::erase_if(got, [&](const auto &t) { return t.first >= last; });
+  EXPECT_EQ(got, want);
   EXPECT_GT(want.size(), 20u);
 }
 
