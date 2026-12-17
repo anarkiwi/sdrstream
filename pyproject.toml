@@ -12,7 +12,7 @@ test = ["numpy", "pyzmq", "pyyaml", "pytest", "pytest-xdist", "pysayme"]
 line-length = 88
 
 [tool.pylint.main]
-source-roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware"]
+source-roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]
 jobs = 0
 
 [tool.pylint.format]
@@ -24,7 +24,7 @@ extension-pkg-allow-list = ["pmt", "gnuradio", "osmosdr"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/grcompat", "tests/rtltcp_interop"]
-pythonpath = ["tests/grcompat"]
+pythonpath = ["tests/grcompat", "tools"]
 
 [tool.pysayme]
 roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]

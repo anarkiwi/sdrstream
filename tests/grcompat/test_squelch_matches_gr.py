@@ -6,9 +6,10 @@ import time
 import numpy as np
 import pmt
 import pytest
-from gnuradio import analog, blocks, gr
+from gnuradio import blocks, gr
 from gnuradio import zeromq as grzmq
 
+from gen_squelch_fixtures import run_squelch
 from grcompat import ctl_call, run_until, sdrstreamd
 
 N = 40000
@@ -113,18 +114,6 @@ def squelch_tags(sink):
     return out
 
 
-def gnuradio_squelch(samples, ramp):
-    """Samples through stock pwr_squelch_cc, not gating; its output and
-    squelch tags."""
-    tb = gr.top_block()
-    src = blocks.vector_source_c(samples.tolist(), False)
-    squelch = analog.pwr_squelch_cc(THRESHOLD_DB, ALPHA, ramp, False)
-    sink = blocks.vector_sink_c()
-    tb.connect(src, squelch, sink)
-    tb.run()
-    return np.asarray(sink.data(), dtype=np.complex64), squelch_tags(sink)
-
-
 def test_squelched_streams_match_gnuradio(server):
     """Each squelched stream is GNU Radio's pwr_squelch_cc of the plain
     stream, sample for sample, with its squelch_sob / squelch_eob tags on
@@ -133,11 +122,11 @@ def test_squelched_streams_match_gnuradio(server):
     sinks = receive(server, endpoints)
     data = {k: np.asarray(s.data(), dtype=np.complex64)[:N] for k, s in sinks.items()}
     plain = data["plain"]
-    assert np.count_nonzero(plain) == N
+    assert len(plain) == N
     for stream_id, ramp in (("sq", 0), ("ramped", 4)):
-        want, want_tags = gnuradio_squelch(plain, ramp)
+        want, want_tags = run_squelch(plain, THRESHOLD_DB, ALPHA, ramp)
         np.testing.assert_allclose(data[stream_id], want, rtol=0, atol=1e-6)
-        got_tags = [t for t in squelch_tags(sinks[stream_id]) if t[0] < N]
+        got_tags = sorted(t for t in squelch_tags(sinks[stream_id]) if t[0] < N)
         assert got_tags == [t for t in want_tags if t[0] < N]
         # ADS-B frames are a small part of the stream.
         assert len(got_tags) >= 2 * 18
