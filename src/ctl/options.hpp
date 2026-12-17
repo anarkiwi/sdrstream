@@ -17,6 +17,8 @@ namespace sdrstream::ctl {
 double parse_number(const std::string &text);
 // cf32, cs16, cs8 or cu8, any case.
 v1::SampleFormat parse_format(const std::string &text);
+// none, zstd or zstd:LEVEL.
+v1::Compression parse_compression(const std::string &text);
 // soapy or uhd, any case.
 v1::Backend parse_backend(const std::string &text);
 // rx or tx, any case.
@@ -85,6 +87,7 @@ struct StreamOptions {
   bool tags = false;
   uint32_t hwm = 0;
   uint32_t items_per_message = 0;
+  std::string compress;
   std::string rtltcp;
   bool allow_control = false;
   uint32_t tuner_type = 0;

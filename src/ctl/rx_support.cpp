@@ -199,8 +199,10 @@ void Progress::draw(uint64_t samples, const std::string &fields) {
   const auto secs = [&](auto from) {
     return std::chrono::duration<double>(now - from).count();
   };
+  const double wire_rate =
+      first_ ? rate(wire_bytes_ - first_wire_, secs(*first_)) : 0;
   err_ << (drawn_ ? "\r" : "")
-       << line(samples, fields, secs(start_),
+       << line(samples, fields + wire_fields(wire_rate), secs(start_),
                first_ ? std::optional<double>(
                             rate(samples - first_samples_, secs(*first_)))
                       : std::nullopt)
@@ -216,6 +218,7 @@ void Progress::update(uint64_t samples, const std::string &fields) {
   if (!first_ && samples > first_samples_) {
     first_ = now;
     first_samples_ = samples;
+    first_wire_ = wire_bytes_;
   }
   if (!enabled_ || now - last_ < interval_) {
     return;
@@ -235,6 +238,30 @@ void Progress::reconnecting(uint64_t samples) {
   ++reconnects_;
   first_.reset();
   first_samples_ = samples;
+}
+
+void Progress::set_wire(uint64_t wire_bytes, uint64_t message_bytes,
+                        bool compressed) {
+  wire_ = true;
+  wire_bytes_ = wire_bytes;
+  message_bytes_ = message_bytes;
+  compressed_ = compressed;
+}
+
+std::string Progress::wire_fields(double wire_rate) const {
+  if (!wire_) {
+    return "";
+  }
+  char text[64];
+  std::snprintf(text, sizeof(text), ", wire %.2f Mbps", wire_rate * 8 / 1e6);
+  std::string out = text;
+  if (compressed_ && wire_bytes_ > 0) {
+    std::snprintf(text, sizeof(text), ", ratio %.2f",
+                  static_cast<double>(message_bytes_) /
+                      static_cast<double>(wire_bytes_));
+    out += text;
+  }
+  return out;
 }
 
 void Progress::finish(uint64_t samples, uint64_t errors, uint64_t dropped) {

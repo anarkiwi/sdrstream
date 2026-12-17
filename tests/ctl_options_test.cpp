@@ -253,6 +253,28 @@ TEST(CtlStreamCreate, Builds) {
   EXPECT_EQ(sc.rtltcp().tuner_type(), 5u);
   r.tags = true;
   EXPECT_THROW(ctl::build_stream_create(r), UsageError);
+  r.tags = false;
+  r.compress = "zstd";
+  EXPECT_THROW(ctl::build_stream_create(r), UsageError);
+}
+
+TEST(CtlStreamCreate, Compression) {
+  ctl::StreamOptions o;
+  o.stream_id = "s";
+  o.radio = "r";
+  EXPECT_FALSE(ctl::build_stream_create(o).zmq().has_compression());
+  o.compress = "ZSTD:5";
+  auto sc = ctl::build_stream_create(o);
+  EXPECT_EQ(sc.zmq().compression().codec(), v1::Compression::ZSTD);
+  EXPECT_EQ(sc.zmq().compression().level(), 5);
+  o.compress = "none";
+  EXPECT_EQ(ctl::build_stream_create(o).zmq().compression().codec(),
+            v1::Compression::NONE);
+  for (const char *bad : {"zstd:", "zstd:fast", "zstd:1000", "lz4"}) {
+    o.compress = bad;
+    EXPECT_THROW(ctl::build_stream_create(o), UsageError) << bad;
+  }
+  EXPECT_EQ(ctl::parse_compression("zstd").level(), 1);
 }
 
 TEST(CtlEndpoints, ServerAndData) {
@@ -328,6 +350,24 @@ TEST(CtlProgress, Line) {
   q.update(1, 0, 0);
   q.finish(1, 0, 0);
   EXPECT_TRUE(quiet.str().empty());
+}
+
+TEST(CtlProgress, Wire) {
+  std::ostringstream err;
+  ctl::Progress p(err, true, std::nullopt, std::chrono::milliseconds(0));
+  EXPECT_EQ(p.wire_fields(1e6), "");
+  p.set_wire(1000, 1000, false);
+  EXPECT_EQ(p.wire_fields(1.5e6), ", wire 12.00 Mbps");
+  p.set_wire(1000, 3500, true);
+  EXPECT_EQ(p.wire_fields(0), ", wire 0.00 Mbps, ratio 3.50");
+  p.update(0, 0, 0);
+  EXPECT_NE(err.str().find("dropped 0, wire 0.00 Mbps, ratio 3.50]"),
+            std::string::npos)
+      << err.str();
+  // Before anything arrives there is no ratio.
+  ctl::Progress q(err, true, std::nullopt);
+  q.set_wire(0, 0, true);
+  EXPECT_EQ(q.wire_fields(0), ", wire 0.00 Mbps");
 }
 
 TEST(CtlRetry, Policy) {

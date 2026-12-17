@@ -86,6 +86,13 @@ public:
   // The stream was lost with samples written so far: count a reconnect and
   // wait for more.
   void reconnecting(uint64_t samples);
+  // Bytes received so far on the wire and after decompression; from the
+  // first call the line shows the wire rate and, when compressed, the
+  // compression ratio.
+  void set_wire(uint64_t wire_bytes, uint64_t message_bytes, bool compressed);
+  // Those fields for a wire rate in bytes per second, e.g.
+  // ", wire 1.20 Mbps, ratio 3.50"; empty before set_wire.
+  std::string wire_fields(double wire_rate) const;
   // elapsed: seconds since the start; rate: samples per second, or none
   // while waiting for the first sample.
   std::string line(uint64_t samples, uint64_t errors, uint64_t dropped,
@@ -106,6 +113,11 @@ private:
   std::optional<std::chrono::steady_clock::time_point> first_;
   uint64_t first_samples_ = 0;
   uint64_t reconnects_ = 0;
+  bool wire_ = false;
+  bool compressed_ = false;
+  uint64_t wire_bytes_ = 0;
+  uint64_t message_bytes_ = 0;
+  uint64_t first_wire_ = 0;
   bool drawn_ = false;
   std::string label_;
   void draw(uint64_t samples, const std::string &fields);

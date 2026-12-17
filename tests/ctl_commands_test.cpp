@@ -291,6 +291,15 @@ TEST_F(CtlTest, PersistentStreams) {
   r = ctl({"-s", unix_, "stream", "create", "s2", "-r", "r", "--layout",
            "sideways"});
   EXPECT_EQ(r.status, 2);
+  r = ctl(
+      {"-s", unix_, "stream", "create", "s3", "-r", "r", "--compress", "zstd"});
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.out.find("codec: ZSTD"), std::string::npos) << r.out;
+  EXPECT_NE(r.out.find("level: 1"), std::string::npos) << r.out;
+  r = ctl({"-s", unix_, "stream", "create", "s4", "-r", "r", "--direction",
+           "tx", "--compress", "zstd"});
+  EXPECT_EQ(r.status, 1) << r.err;
+  EXPECT_NE(r.err.find("UNSUPPORTED"), std::string::npos) << r.err;
 }
 
 TEST_F(CtlTest, SequencesAndPending) {
@@ -447,6 +456,35 @@ TEST_F(CtlTest, RxSigmfMatchesTheSimulator) {
   const auto n0 = find_index(got, 10 * static_cast<int64_t>(kRate));
   ASSERT_TRUE(n0);
   EXPECT_TRUE(matches_from(got, *n0, got.size()));
+}
+
+TEST_F(CtlTest, RxCompressedMatchesTheSimulator) {
+  const auto base = dir_ / "zcap";
+  auto r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--freq",
+                "100M", "--rate", "1M", "--format", "cs16", "--nsamples",
+                "200000", "--compress", "zstd:3", "-o", base.string()});
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_NE(r.err.find("100%"), std::string::npos) << r.err;
+  EXPECT_NE(r.err.find(" Mbps, ratio "), std::string::npos) << r.err;
+  sigmf::Reader rec(base);
+  EXPECT_EQ(rec.samples(), 200000u);
+  EXPECT_TRUE(rec.metadata().annotations.empty());
+  const auto got = read_cs16(rec);
+  const auto n0 = find_index(got, 10 * static_cast<int64_t>(kRate));
+  ASSERT_TRUE(n0);
+  EXPECT_TRUE(matches_from(got, *n0, got.size()));
+
+  // Uncompressed, the line shows the wire rate without a ratio.
+  r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--rate", "1M",
+           "--format", "cu8", "--nsamples", "5000", "-o", "-"});
+  ASSERT_EQ(r.status, 0) << r.err;
+  EXPECT_EQ(r.out.size(), 10000u);
+  EXPECT_NE(r.err.find(" Mbps]"), std::string::npos) << r.err;
+  EXPECT_EQ(r.err.find("ratio"), std::string::npos) << r.err;
+
+  r = ctl({"rx", "-s", unix_, "--driver-args", sim_args(), "--compress",
+           "brotli", "-o", "-"});
+  EXPECT_EQ(r.status, 2) << r.err;
 }
 
 TEST_F(CtlTest, RxTimedStart) {

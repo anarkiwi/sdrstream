@@ -34,6 +34,7 @@ struct RxOptions {
   bool tags = true;
   bool quiet = false;
   std::string socket = "push";
+  std::string compress = "none";
   double timeout = 10;
   std::string retry = "0";
   double retry_delay = 1;
@@ -99,6 +100,10 @@ struct RxState {
   std::vector<uint32_t> channels;
   v1::SampleFormat wire_format = v1::CF32;
   v1::ZmqTransport::Socket socket = v1::ZmqTransport::PUSH;
+  v1::Compression compression;
+  // Received across attempts, on the wire and decompressed.
+  uint64_t wire_bytes = 0;
+  uint64_t message_bytes = 0;
   std::unique_ptr<Recorder> recorder;
   std::optional<uint64_t> total;
   Progress *progress = nullptr;
@@ -231,6 +236,7 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
   z->set_socket(st.socket);
   z->add_endpoints(bind_endpoint(o.data, ctx.server, unique));
   z->set_tags(o.tags);
+  *z->mutable_compression() = st.compression;
   const auto created = call(*session, req, "stream create").stream_create();
 
   StreamReaderConfig rc;
@@ -241,7 +247,18 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
   rc.wire_format = st.wire_format;
   rc.layout = channels.size() > 1 ? v1::INTERLEAVED : v1::SEPARATE;
   rc.channels = channels.size();
+  rc.compression = created.compression();
   StreamReader reader(rc);
+  const bool compressed = wire::compressed(created.compression());
+  uint64_t counted_wire = 0;
+  uint64_t counted_message = 0;
+  const auto count_wire = [&] {
+    st.wire_bytes += reader.wire_bytes() - counted_wire;
+    st.message_bytes += reader.message_bytes() - counted_message;
+    counted_wire = reader.wire_bytes();
+    counted_message = reader.message_bytes();
+    st.progress->set_wire(st.wire_bytes, st.message_bytes, compressed);
+  };
 
   req.Clear();
   req.mutable_stream_start()->set_stream_id(stream_id);
@@ -314,6 +331,7 @@ Attempt attempt(Context &ctx, const RxOptions &o, RxState &st) {
           std::min<uint64_t>(want, *total - recorder.samples()));
     }
     const auto r = reader.recv(ptrs, want, kPoll);
+    count_wire();
     const auto now = std::chrono::steady_clock::now();
     if (r.error == "timeout" && r.tags.empty()) {
       if (session->closed()) {
@@ -358,6 +376,7 @@ int rx(Context &ctx, const RxOptions &o) {
   if (st.socket == v1::ZmqTransport::SOCKET_UNSPECIFIED) {
     throw UsageError("--socket is push or pub");
   }
+  st.compression = parse_compression(o.compress);
   RetryPolicy retry(parse_retry(o.retry), o.retry_delay, o.retry_max_delay);
   st.open = load_radio(o.radio);
   st.channels = radio_channels(st.open, o.radio);
@@ -447,6 +466,9 @@ void add_rx(CLI::App &app, Context &ctx) {
                 "Tagged stream (needed for SigMF times and frequencies, "
                 "default on)");
   cmd->add_option("--socket", o->socket, "push (no loss, one reader) or pub")
+      ->capture_default_str();
+  cmd->add_option("--compress", o->compress,
+                  "none, zstd or zstd:LEVEL: compress each data message")
       ->capture_default_str();
   cmd->add_option("--stall-timeout,--timeout", o->timeout,
                   "Seconds without samples, while streaming, that count as a "

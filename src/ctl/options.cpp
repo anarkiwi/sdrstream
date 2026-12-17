@@ -2,6 +2,7 @@
 
 #include "commands.hpp"
 #include "sdrstream/common/yaml_proto.hpp"
+#include "sdrstream/wire/wire.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -87,6 +88,14 @@ double parse_number(const std::string &text) {
     throw UsageError("not a number: '" + text + "'");
   }
   return v * scale;
+}
+
+v1::Compression parse_compression(const std::string &text) {
+  try {
+    return wire::parse_compression(lower(text));
+  } catch (const std::invalid_argument &e) {
+    throw UsageError(e.what());
+  }
 }
 
 v1::SampleFormat parse_format(const std::string &text) {
