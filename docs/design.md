@@ -933,6 +933,17 @@ One multi-stage `Dockerfile` on Alpine, built for `linux/amd64` and
   plain or squelched and compressed, and decoding the same messages from
   recordings with and without `--squelch-auto`.
 - Coverage above 85% (gcovr); clang-format LLVM.
+- CPU: `tests/sdrstream_rx_bench` (built with the tests) feeds a receive
+  stream pre-generated chunks of the simulated ADS-B signal (default CS8
+  from the radio, as SoapyRTLSDR delivers, and CU8 on the wire, at
+  2.4 Msps) as fast as it sends them, and reports the sender's CPU per
+  item and as a fraction of a core at that rate; `--zstd`,
+  `--squelch-auto`, `--host-format`, `--wire-format`, `--chunk` and
+  `--items-per-message` select the stream. `tools/profile-stream.sh BUILD
+  SECONDS [RX_ARGS...]`, in the build container, runs `sdrstreamd` with the
+  simulated ADS-B radio under `sdrstreamctl rx` and reports the server's
+  CPU per thread, with `PERF=1` also a `perf` profile (the container needs
+  `--cap-add PERFMON`). Not run in CI.
 - Hardware: `tools/hw-check.sh` runs `tests/hardware` against an attached
   radio, per backend: enumeration, SigMF capture with no errors or drops
   and non-zero signal, device-timed start, chained timed bursts
