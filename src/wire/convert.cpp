@@ -78,6 +78,43 @@ void from_float(const float *in, v1::SampleFormat to, void *out, size_t n) {
   }
 }
 
+// Every conversion from an 8-bit format, tabulated over all byte values with
+// the float path so results are identical to it.
+struct ByteLut {
+  std::array<uint8_t, 256> byte;
+  std::array<int16_t, 256> cs16;
+  std::array<float, 256> cf32;
+};
+
+ByteLut make_byte_lut(v1::SampleFormat from) {
+  std::array<uint8_t, 256> in;
+  for (size_t i = 0; i < in.size(); ++i) {
+    in[i] = static_cast<uint8_t>(i);
+  }
+  ByteLut lut;
+  to_float(from, in.data(), lut.cf32.data(), in.size());
+  from_float(lut.cf32.data(), from == v1::CS8 ? v1::CU8 : v1::CS8,
+             lut.byte.data(), in.size());
+  from_float(lut.cf32.data(), v1::CS16, lut.cs16.data(), in.size());
+  return lut;
+}
+
+const ByteLut &byte_lut(v1::SampleFormat from) {
+  static const ByteLut cs8 = make_byte_lut(v1::CS8);
+  static const ByteLut cu8 = make_byte_lut(v1::CU8);
+  return from == v1::CS8 ? cs8 : cu8;
+}
+
+template <typename T>
+void lut_convert(const std::array<T, 256> &lut, const void *in, void *out,
+                 size_t n) {
+  const auto *i = static_cast<const uint8_t *>(in);
+  auto *o = static_cast<T *>(out);
+  for (size_t k = 0; k < n; ++k) {
+    o[k] = lut[i[k]];
+  }
+}
+
 template <size_t B>
 void interleave_fixed(std::span<const void *const> channels, void *out,
                       size_t n) {
@@ -154,6 +191,20 @@ void convert(v1::SampleFormat from, const void *in, v1::SampleFormat to,
     return;
   }
   const size_t scalars = n * 2;
+  if (from == v1::CS8 || from == v1::CU8) {
+    const ByteLut &lut = byte_lut(from);
+    switch (to) {
+    case v1::CF32:
+      lut_convert(lut.cf32, in, out, scalars);
+      return;
+    case v1::CS16:
+      lut_convert(lut.cs16, in, out, scalars);
+      return;
+    default:
+      lut_convert(lut.byte, in, out, scalars);
+      return;
+    }
+  }
   if (from == v1::CF32) {
     from_float(static_cast<const float *>(in), to, out, scalars);
     return;
