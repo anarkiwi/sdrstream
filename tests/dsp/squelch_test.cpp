@@ -692,6 +692,47 @@ TEST(SquelchNoise, WarmUpPassesEverything) {
   EXPECT_FALSE(squelch.noise_floor_db());
 }
 
+TEST(SquelchNoise, FloorIsTheQuantileOfTheWindowAtEachEstimate) {
+  // Re-estimated every blocks / 64 blocks once the window is full.
+  constexpr unsigned block = 64, blocks = 256, every = blocks / 64;
+  PowerSquelch squelch(noise_config(block, blocks));
+  std::mt19937 rng(7);
+  std::uniform_int_distribution<int> level(-60, -20);
+  std::vector<cf> data;
+  for (unsigned b = 0; b < 4 * blocks; ++b) {
+    auto chunk = gaussian(block, level(rng), b);
+    if (b % 5 == 0) {
+      std::fill(chunk.begin(), chunk.end(), cf(0.0f, 0.0f));
+    }
+    data.insert(data.end(), chunk.begin(), chunk.end());
+  }
+  const auto want = [&](size_t end_block) {
+    std::vector<double> means;
+    for (size_t b = end_block - blocks; b < end_block; ++b) {
+      double sum = 0.0;
+      for (size_t i = b * block; i < (b + 1) * block; ++i) {
+        sum += std::norm(data[i]);
+      }
+      means.push_back(sum / block);
+    }
+    const auto k = static_cast<size_t>(NOISE_QUANTILE * (blocks - 1));
+    std::nth_element(means.begin(), means.begin() + k, means.end());
+    return 10.0 *
+           std::log10(std::max(means[k] / noise_quantile_ratio(block), 1e-20));
+  };
+  std::vector<Edge> edges;
+  size_t done = 0;
+  for (size_t end_block = blocks; end_block <= 4 * blocks;
+       end_block += every) {
+    std::vector<void *> ptrs{data.data() + done};
+    squelch.process(v1::CF32, ptrs, end_block * block - done, std::nullopt,
+                    edges);
+    done = end_block * block;
+    ASSERT_TRUE(squelch.noise_floor_db()) << end_block;
+    EXPECT_NEAR(*squelch.noise_floor_db(), want(end_block), 1e-3) << end_block;
+  }
+}
+
 TEST(SquelchNoise, SilenceStaysClosed) {
   std::vector<cf> data(16 * 4 * 3, cf(0));
   PowerSquelch squelch(noise_config(16, 4));
