@@ -706,12 +706,14 @@ TEST(SquelchNoise, FloorIsTheQuantileOfTheWindowAtEachEstimate) {
     }
     data.insert(data.end(), chunk.begin(), chunk.end());
   }
+  // process() gates data in place.
+  const auto input = data;
   const auto want = [&](size_t end_block) {
     std::vector<double> means;
     for (size_t b = end_block - blocks; b < end_block; ++b) {
       double sum = 0.0;
       for (size_t i = b * block; i < (b + 1) * block; ++i) {
-        sum += std::norm(data[i]);
+        sum += std::norm(input[i]);
       }
       means.push_back(sum / block);
     }
@@ -722,8 +724,7 @@ TEST(SquelchNoise, FloorIsTheQuantileOfTheWindowAtEachEstimate) {
   };
   std::vector<Edge> edges;
   size_t done = 0;
-  for (size_t end_block = blocks; end_block <= 4 * blocks;
-       end_block += every) {
+  for (size_t end_block = blocks; end_block <= 4 * blocks; end_block += every) {
     std::vector<void *> ptrs{data.data() + done};
     squelch.process(v1::CF32, ptrs, end_block * block - done, std::nullopt,
                     edges);
