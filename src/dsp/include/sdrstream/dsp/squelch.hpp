@@ -150,10 +150,17 @@ private:
   void power(v1::SampleFormat format, std::span<void *const> channels,
              size_t offset, size_t n, std::optional<size_t> trigger);
   void run(size_t n, float *gains);
-  void step(float power, float &gain);
+  // Filter n powers and decide their gains.
+  void steps(const float *power, size_t n, float *gains);
+  // Decide the gain of the next item, its power already filtered.
+  void step(float &gain);
   void open_ahead(uint64_t item);
   void add_block(float mean);
   void estimate();
+  // Update sorted_ by removed_ and added_; false if a removed mean is not
+  // in it.
+  bool update_sorted();
+  void invalidate_sorted();
   void scale(v1::SampleFormat format, std::span<void *const> channels,
              size_t offset, size_t n, const float *gains);
 
@@ -186,7 +193,13 @@ private:
 
   // Noise floor estimate: block means of the trigger power in a ring.
   std::vector<float> means_;
+  // The window sorted as of the last estimate, while sorted_valid_, and
+  // the means that left and entered it since.
   std::vector<float> sorted_;
+  bool sorted_valid_ = false;
+  std::vector<float> removed_;
+  std::vector<float> added_;
+  std::vector<float> merged_;
   size_t next_mean_ = 0;
   size_t filled_ = 0;
   size_t since_estimate_ = 0;

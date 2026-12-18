@@ -5,9 +5,11 @@
 #include <volk/volk.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <numbers>
 #include <stdexcept>
 
@@ -23,6 +25,36 @@ template <typename T> T *alloc(size_t n) {
     throw std::bad_alloc();
   }
   return p;
+}
+
+// |x|^2 of each byte value of an 8-bit format's scalar, scaled as to_cf32
+// scales it.
+std::array<float, 256> byte_squares(v1::SampleFormat format) {
+  std::array<uint8_t, 256> bytes{};
+  for (size_t b = 0; b < bytes.size(); ++b) {
+    bytes[b] = static_cast<uint8_t>(b);
+  }
+  std::array<float, 256> values{};
+  std::array<int8_t, 256> scratch{};
+  to_cf32(format, bytes.data(), values.data(), scratch.data(), 128);
+  for (auto &v : values) {
+    v *= v;
+  }
+  return values;
+}
+
+const std::array<float, 256> &squares(v1::SampleFormat format) {
+  static const auto cs8 = byte_squares(v1::CS8);
+  static const auto cu8 = byte_squares(v1::CU8);
+  return format == v1::CS8 ? cs8 : cu8;
+}
+
+void byte_power(v1::SampleFormat format, const void *in, float *out, size_t n) {
+  const auto &sq = squares(format);
+  const auto *b = static_cast<const uint8_t *>(in);
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = sq[b[2 * i]] + sq[b[2 * i + 1]];
+  }
 }
 
 void fill_zero(v1::SampleFormat format, void *p, size_t n) {
@@ -155,9 +187,46 @@ void PowerSquelch::reset() {
   edges_.clear();
   output_open_ = false;
   next_mean_ = filled_ = since_estimate_ = 0;
+  invalidate_sorted();
   sum_ = 0.0;
   summed_ = 0;
   floor_.reset();
+}
+
+bool PowerSquelch::update_sorted() {
+  std::sort(removed_.begin(), removed_.end());
+  std::sort(added_.begin(), added_.end());
+  merged_.resize(sorted_.size() - removed_.size() + added_.size());
+  auto from = sorted_.cbegin();
+  auto to = merged_.begin();
+  auto r = removed_.cbegin();
+  auto a = added_.cbegin();
+  // Copy the runs of the old window between the means removed and added.
+  while (r != removed_.cend() || a != added_.cend()) {
+    if (r != removed_.cend() && (a == added_.cend() || *r <= *a)) {
+      const auto at = std::lower_bound(from, sorted_.cend(), *r);
+      if (at == sorted_.cend() || *at != *r) {
+        return false;
+      }
+      to = std::copy(from, at, to);
+      from = at + 1;
+      ++r;
+    } else {
+      const auto at = std::lower_bound(from, sorted_.cend(), *a);
+      to = std::copy(from, at, to);
+      *to++ = *a++;
+      from = at;
+    }
+  }
+  std::copy(from, sorted_.cend(), to);
+  sorted_.swap(merged_);
+  return true;
+}
+
+void PowerSquelch::invalidate_sorted() {
+  sorted_valid_ = false;
+  removed_.clear();
+  added_.clear();
 }
 
 void PowerSquelch::set_alpha(double alpha) {
@@ -189,6 +258,7 @@ void PowerSquelch::set_noise_window(unsigned block, unsigned blocks) {
     means_.assign(blocks, 0.0f);
     sorted_.reserve(blocks);
     next_mean_ = filled_ = since_estimate_ = 0;
+    invalidate_sorted();
   }
   config_.noise_block = block;
   config_.noise_blocks = blocks;
@@ -269,14 +339,19 @@ void PowerSquelch::power(v1::SampleFormat format,
   for (size_t c = first; c < last; ++c) {
     const void *in =
         static_cast<const uint8_t *>(channels[c]) + offset * sample_bytes;
-    const float *cf = static_cast<const float *>(in);
-    if (format != v1::CF32) {
-      to_cf32(format, in, samples_.get(), bytes_.get(), n);
-      cf = samples_.get();
-    }
     float *dst = c == first ? pwr_block_.get() : mag_.get();
-    volk_32fc_magnitude_squared_32f(
-        dst, reinterpret_cast<const lv_32fc_t *>(cf), static_cast<unsigned>(n));
+    if (format == v1::CS8 || format == v1::CU8) {
+      byte_power(format, in, dst, n);
+    } else {
+      const float *cf = static_cast<const float *>(in);
+      if (format != v1::CF32) {
+        to_cf32(format, in, samples_.get(), bytes_.get(), n);
+        cf = samples_.get();
+      }
+      volk_32fc_magnitude_squared_32f(dst,
+                                      reinterpret_cast<const lv_32fc_t *>(cf),
+                                      static_cast<unsigned>(n));
+    }
     if (c != first) {
       volk_32f_x2_max_32f(pwr_block_.get(), pwr_block_.get(), mag_.get(),
                           static_cast<unsigned>(n));
@@ -286,9 +361,7 @@ void PowerSquelch::power(v1::SampleFormat format,
 
 void PowerSquelch::run(size_t n, float *gains) {
   if (config_.reference != Reference::NOISE_FLOOR) {
-    for (size_t i = 0; i < n; ++i) {
-      step(pwr_block_[i], gains[i]);
-    }
+    steps(pwr_block_.get(), n, gains);
     return;
   }
   // Split at block boundaries: each block's items are gated against the
@@ -296,9 +369,7 @@ void PowerSquelch::run(size_t n, float *gains) {
   size_t i = 0;
   while (i < n) {
     const size_t len = std::min<size_t>(n - i, config_.noise_block - summed_);
-    for (size_t k = i; k < i + len; ++k) {
-      step(pwr_block_[k], gains[k]);
-    }
+    steps(pwr_block_.get() + i, len, gains + i);
     float sum = 0.0f;
     volk_32f_accumulator_s32f(&sum, pwr_block_.get() + i,
                               static_cast<unsigned>(len));
@@ -315,6 +386,16 @@ void PowerSquelch::run(size_t n, float *gains) {
 
 void PowerSquelch::add_block(float mean) {
   const size_t blocks = config_.noise_blocks;
+  // NaN would break the ordering of the window.
+  if (std::isnan(mean)) {
+    mean = std::numeric_limits<float>::infinity();
+  }
+  if (sorted_valid_) {
+    if (filled_ == blocks) {
+      removed_.push_back(means_[next_mean_]);
+    }
+    added_.push_back(mean);
+  }
   means_[next_mean_] = mean;
   next_mean_ = (next_mean_ + 1) % blocks;
   filled_ = std::min(filled_ + 1, blocks);
@@ -330,9 +411,16 @@ void PowerSquelch::add_block(float mean) {
 }
 
 void PowerSquelch::estimate() {
-  sorted_.assign(means_.begin(), means_.begin() + filled_);
+  // The window sorted: in full the first time, then updated by the blocks
+  // that left and entered it since the last estimate.
+  if (!sorted_valid_ || !update_sorted()) {
+    sorted_.assign(means_.begin(), means_.begin() + filled_);
+    std::sort(sorted_.begin(), sorted_.end());
+    sorted_valid_ = true;
+  }
+  removed_.clear();
+  added_.clear();
   const auto k = static_cast<size_t>(NOISE_QUANTILE * (filled_ - 1));
-  std::nth_element(sorted_.begin(), sorted_.begin() + k, sorted_.end());
   floor_ = std::max(sorted_[k] / noise_quantile_ratio(config_.noise_block),
                     kMinFloor);
   threshold_ = *floor_ * ratio_;
@@ -346,14 +434,45 @@ void PowerSquelch::open_ahead(uint64_t item) {
   }
 }
 
-void PowerSquelch::step(float power, float &gain) {
-  const unsigned ramp = config_.ramp;
-  const uint64_t item = analysed_++;
-  pwr_ = config_.alpha * static_cast<double>(power) + one_minus_alpha_ * pwr_;
+void PowerSquelch::steps(const float *power, size_t n, float *gains) {
+  const double alpha = config_.alpha;
   if (warming_up()) {
-    gain = 1.0f;
+    for (size_t i = 0; i < n; ++i) {
+      pwr_ = alpha * static_cast<double>(power[i]) + one_minus_alpha_ * pwr_;
+    }
+    std::fill(gains, gains + n, 1.0f);
+    analysed_ += n;
     return;
   }
+  size_t i = 0;
+  while (i < n) {
+    if (state_ != State::MUTED) {
+      pwr_ = alpha * static_cast<double>(power[i]) + one_minus_alpha_ * pwr_;
+      step(gains[i++]);
+      continue;
+    }
+    // Muted until the filtered power reaches the threshold.
+    double pwr = pwr_;
+    size_t end = i;
+    for (; end < n; ++end) {
+      pwr = alpha * static_cast<double>(power[end]) + one_minus_alpha_ * pwr;
+      if (!(pwr < threshold_)) {
+        break;
+      }
+    }
+    std::fill(gains + i, gains + end, 0.0f);
+    analysed_ += end - i;
+    pwr_ = pwr;
+    if (end < n) {
+      step(gains[end]);
+    }
+    i = end + 1;
+  }
+}
+
+void PowerSquelch::step(float &gain) {
+  const unsigned ramp = config_.ramp;
+  const uint64_t item = analysed_++;
   const bool mute = pwr_ < threshold_;
   const bool was_open = state_ != State::MUTED;
   switch (state_) {
@@ -422,13 +541,24 @@ void PowerSquelch::gate(v1::SampleFormat format,
   }
   const float *gains = gains_.data();
   if (extended_) {
-    for (size_t k = 0; k < n; ++k) {
-      const bool open = gains[k] != 0.0f;
-      if (open != output_open_) {
-        edges.push_back({k, open ? Edge::SOB : Edge::EOB});
-        opens_ += open;
-        output_open_ = open;
+    for (size_t k = 0; k < n;) {
+      size_t end = k;
+      if (output_open_) {
+        while (end < n && gains[end] != 0.0f) {
+          ++end;
+        }
+        passed_ += end - k;
+      } else {
+        while (end < n && gains[end] == 0.0f) {
+          ++end;
+        }
       }
+      if (end < n) {
+        output_open_ = !output_open_;
+        edges.push_back({end, output_open_ ? Edge::SOB : Edge::EOB});
+        opens_ += output_open_;
+      }
+      k = end;
     }
   } else {
     size_t used = 0;
@@ -438,13 +568,13 @@ void PowerSquelch::gate(v1::SampleFormat format,
       ++used;
     }
     edges_.erase(edges_.begin(), edges_.begin() + static_cast<long>(used));
+    passed_ += static_cast<uint64_t>(
+        std::count_if(gains, gains + n, [](float g) { return g != 0.0f; }));
   }
   for (size_t offset = 0; offset < n; offset += BLOCK) {
     const size_t len = std::min(BLOCK, n - offset);
     scale(format, channels, offset, len, gains + offset);
   }
-  passed_ += static_cast<uint64_t>(
-      std::count_if(gains, gains + n, [](float g) { return g != 0.0f; }));
   gains_.erase(gains_.begin(), gains_.begin() + static_cast<long>(n));
   gated_ += n;
 }

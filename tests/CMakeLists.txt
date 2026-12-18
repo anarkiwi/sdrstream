@@ -52,3 +52,8 @@ add_subdirectory(dsp)
 target_sources(sdrstream_tests PRIVATE rtltcp_protocol_test.cpp rtltcp_test.cpp)
 target_sources(sdrstream_tests PRIVATE ctl_commands_test.cpp ctl_options_test.cpp ctl_sigmf_test.cpp
                                       ctl_tx_test.cpp)
+
+add_executable(sdrstream_rx_bench bench/rx_stream_bench.cpp)
+target_include_directories(sdrstream_rx_bench PRIVATE ${CPPZMQ_INCLUDE_DIR})
+target_link_libraries(sdrstream_rx_bench PRIVATE sdrstreamd_core sdrstream_sim_signal
+                                                 CLI11::CLI11 PkgConfig::ZMQ)

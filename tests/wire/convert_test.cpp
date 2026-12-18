@@ -127,6 +127,52 @@ TEST(Convert, BetweenIntegerFormats) {
   }
 }
 
+TEST(Convert, ByteSourcesMatchFloatPath) {
+  std::vector<uint8_t> in(2 * 256);
+  for (size_t i = 0; i < 256; ++i) {
+    in[2 * i] = static_cast<uint8_t>(i);
+    in[2 * i + 1] = static_cast<uint8_t>(255 - i);
+  }
+  const size_t n = in.size() / 2;
+  for (auto from : {v1::CS8, v1::CU8}) {
+    std::vector<float> mid(in.size());
+    convert(from, in.data(), v1::CF32, mid.data(), n);
+    for (auto to : {v1::CF32, v1::CS16, v1::CS8, v1::CU8}) {
+      if (to == from) {
+        continue;
+      }
+      const size_t bytes = n * sample_size(to);
+      std::vector<uint8_t> got(bytes);
+      std::vector<uint8_t> want(bytes);
+      convert(from, in.data(), to, got.data(), n);
+      convert(v1::CF32, mid.data(), to, want.data(), n);
+      EXPECT_EQ(got, want) << sigmf_datatype(from) << " -> "
+                           << sigmf_datatype(to);
+    }
+  }
+}
+
+TEST(Convert, ByteSourceKnownValues) {
+  const std::vector<int8_t> cs8 = {-128, -127, 0, 127};
+  std::vector<uint8_t> cu8(cs8.size());
+  convert(v1::CS8, cs8.data(), v1::CU8, cu8.data(), cs8.size() / 2);
+  EXPECT_EQ(cu8, (std::vector<uint8_t>{0, 0, 128, 255}));
+  std::vector<int16_t> cs16(cs8.size());
+  convert(v1::CS8, cs8.data(), v1::CS16, cs16.data(), cs8.size() / 2);
+  EXPECT_EQ(cs16, (std::vector<int16_t>{-32768, -32767, 0, 32767}));
+  std::vector<int8_t> back(cu8.size());
+  convert(v1::CU8, cu8.data(), v1::CS8, back.data(), cu8.size() / 2);
+  EXPECT_EQ(back, (std::vector<int8_t>{-127, -127, 0, 127}));
+}
+
+TEST(Convert, ByteSourceInPlace) {
+  std::vector<int8_t> buf = {-128, -1, 0, 1, 64, 127};
+  std::vector<uint8_t> want(buf.size());
+  convert(v1::CS8, buf.data(), v1::CU8, want.data(), buf.size() / 2);
+  convert(v1::CS8, buf.data(), v1::CU8, buf.data(), buf.size() / 2);
+  EXPECT_EQ(std::memcmp(buf.data(), want.data(), buf.size()), 0);
+}
+
 TEST(Convert, SameFormatCopies) {
   std::vector<int16_t> in = {1, 2, 3, 4};
   std::vector<int16_t> out(4);
