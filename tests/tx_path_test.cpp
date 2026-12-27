@@ -190,9 +190,10 @@ TEST_F(TxPathTest, PartialWritesKeepBurstFlagsOnTheirSamples) {
   EXPECT_EQ(w[2].n, 7u);
   EXPECT_TRUE(w[2].meta.eob);
   EXPECT_EQ(w[0].bytes + w[2].bytes, chunk("a", 10, 0).data[0]);
-  EXPECT_EQ(path.counters("a").items, 10u);
   EXPECT_TRUE(path.is_open());
   EXPECT_EQ(path.streamer().mtu, 100u);
+  path.pause();
+  EXPECT_EQ(path.counters("a").items, 10u);
 }
 
 TEST_F(TxPathTest, ConvertsToTheStreamerFormatAndDropsMisshapenChunks) {
@@ -288,7 +289,7 @@ TEST_F(TxPathTest, StatusWithoutSupportDoesNotSpin) {
   }
   std::this_thread::sleep_for(200ms);
   std::lock_guard lock(target.m);
-  // Each failed call waits a timeout (20 ms) before the next.
+  // Each failed call waits a timeout before the next.
   EXPECT_LT(target.status_calls, 30);
 }
 

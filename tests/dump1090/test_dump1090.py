@@ -6,7 +6,6 @@ automatic squelch."""
 import json
 import os
 import shutil
-import socket
 import subprocess
 import time
 from pathlib import Path
@@ -14,7 +13,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-SDRSTREAMD = os.environ.get("SDRSTREAMD") or shutil.which("sdrstreamd")
+from server import free_port, start_server, stop_server
+
 SDRSTREAMCTL = os.environ.get("SDRSTREAMCTL") or shutil.which("sdrstreamctl")
 DUMP1090 = os.environ.get("DUMP1090") or shutil.which("dump1090")
 CONFIG = Path(__file__).with_name("adsb_sim.yaml")
@@ -26,36 +26,6 @@ LAT = 37.6188
 LON = -122.375
 ALTITUDE = 10000
 DECODE_SECONDS = 30
-
-
-def free_port():
-    """A TCP port nothing is listening on."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def start_server(sock, tcp):
-    """sdrstreamd on a Unix socket and TCP, once it is listening."""
-    assert SDRSTREAMD, "sdrstreamd not found"
-    # pylint: disable-next=consider-using-with
-    proc = subprocess.Popen(
-        [SDRSTREAMD, "--unix", str(sock), "--listen", tcp, "--status-interval", "0"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 20
-    while not sock.exists() and time.monotonic() < deadline:
-        assert proc.poll() is None, "sdrstreamd exited"
-        time.sleep(0.05)
-    assert sock.exists(), "sdrstreamd did not start"
-    return proc
-
-
-def stop_server(proc):
-    """Stop sdrstreamd."""
-    proc.terminate()
-    proc.wait(timeout=30)
 
 
 @pytest.fixture(name="server")

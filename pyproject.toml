@@ -6,13 +6,13 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-test = ["numpy", "pyzmq", "pyyaml", "pytest", "pytest-xdist", "pysayme"]
+test = ["numpy", "pyzmq", "pyyaml", "pytest", "pytest-xdist", "pysayme>=0.15"]
 
 [tool.black]
 line-length = 88
 
 [tool.pylint.main]
-source-roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]
+source-roots = ["tests/common", "tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]
 jobs = 0
 
 [tool.pylint.format]
@@ -28,10 +28,13 @@ ignored-modules = ["numba"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/grcompat", "tests/rtltcp_interop"]
-pythonpath = ["tests/grcompat", "tools"]
+pythonpath = ["tests/common", "tests/grcompat", "tools"]
 
 [tool.pysayme]
-roots = ["tests/grcompat", "tests/rtltcp_interop", "tests/dump1090", "tests/hardware", "tools"]
+roots = ["tests", "tools"]
+strict-roots = true
+strict-reasons = true
+vectorize = true
 
 [tool.pysayme.exclude]
 "build-*/*" = "local CMake build trees, not project code"

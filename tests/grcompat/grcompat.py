@@ -11,8 +11,9 @@ import pmt
 import yaml
 from gnuradio import blocks, gr
 
+from server import start_server, stop_server
+
 ZMQTOOL = os.environ.get("SDRSTREAM_ZMQTOOL") or shutil.which("sdrstream-zmqtool")
-SDRSTREAMD = os.environ.get("SDRSTREAMD") or shutil.which("sdrstreamd")
 SDRSTREAMCTL = os.environ.get("SDRSTREAMCTL") or shutil.which("sdrstreamctl")
 
 # Per format: numpy scalar dtype, GNU Radio scalar size and vector sink.
@@ -128,19 +129,7 @@ def ctl_call(server, yaml_text):
 def sdrstreamd(tmp_path):
     """Run an sdrstreamd on a Unix socket in tmp_path, yielding its address
     for sdrstreamctl; for a pytest fixture."""
-    assert SDRSTREAMD, "sdrstreamd not found"
     sock = tmp_path / "sdrstream.sock"
-    # pylint: disable-next=consider-using-with
-    proc = subprocess.Popen(
-        [SDRSTREAMD, "--unix", str(sock), "--status-interval", "0"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 20
-    while not sock.exists() and time.monotonic() < deadline:
-        assert proc.poll() is None, "sdrstreamd exited"
-        time.sleep(0.05)
-    assert sock.exists(), "sdrstreamd did not start"
+    proc = start_server(sock)
     yield f"unix:{sock}"
-    proc.terminate()
-    proc.wait(timeout=30)
+    stop_server(proc)
