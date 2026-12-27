@@ -127,12 +127,13 @@ COPY --from=build /out/ctl/ /
 WORKDIR /src/sdrstream
 COPY pyproject.toml ./
 COPY tools tools
+COPY tests/common tests/common
 COPY tests/grcompat tests/grcompat
 COPY tests/rtltcp_interop tests/rtltcp_interop
 COPY tests/hardware tests/hardware
 COPY tests/dump1090 tests/dump1090
-RUN black --check tests/grcompat tests/rtltcp_interop tests/hardware tools \
-    && pylint tests/grcompat tests/rtltcp_interop tests/hardware tools \
+RUN black --check tests/common tests/grcompat tests/rtltcp_interop tests/hardware tools \
+    && pylint tests/common tests/grcompat tests/rtltcp_interop tests/hardware tools \
     && pysayme check --behaviour \
     && python3 -m pytest -n auto -p xdist -p no:pysayme -p no:cacheprovider
 
@@ -158,9 +159,10 @@ COPY --from=build /out/sim/ /
 COPY --from=build /out/ctl/ /
 WORKDIR /src/sdrstream
 COPY pyproject.toml ./
+COPY tests/common tests/common
 COPY tests/dump1090 tests/dump1090
 RUN black --check tests/dump1090 \
-    && pylint tests/dump1090 \
+    && pylint tests/common tests/dump1090 \
     && python3 -m pytest -n auto -p xdist -p no:cacheprovider tests/dump1090
 
 FROM alpine:${ALPINE_VERSION} AS sdrstream
@@ -190,5 +192,6 @@ ENV OMP_NUM_THREADS=2 \
     OPENBLAS_NUM_THREADS=2
 WORKDIR /src/sdrstream
 COPY pyproject.toml ./
+COPY tests/common tests/common
 COPY tests/hardware tests/hardware
 ENTRYPOINT ["python3", "-m", "pytest", "-p", "no:cacheprovider", "tests/hardware"]

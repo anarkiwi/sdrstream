@@ -19,6 +19,8 @@ import numpy as np
 import pytest
 import yaml
 
+from server import free_port
+
 ARGS = os.environ.get("SDRSTREAM_HW_ARGS", "")
 # Device args naming a Soapy driver are for the Soapy backend only.
 DEFAULT_BACKENDS = "soapy" if "driver=" in ARGS else "uhd,soapy"
@@ -92,13 +94,6 @@ def call(requests, check=True):
     if check:
         assert proc.returncode == 0, proc.stdout + proc.stderr
     return replies
-
-
-def free_port():
-    """A TCP port nothing is listening on."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 def radio_open(backend, radio_id, rate=RATE, **extra):
