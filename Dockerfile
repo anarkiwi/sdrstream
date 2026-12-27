@@ -108,7 +108,7 @@ RUN apk add --no-cache \
     py3-pyzmq \
     py3-tqdm \
     py3-yaml
-ARG PYSAYME_VERSION=0.15.0
+ARG PYSAYME_VERSION=0.16.0
 RUN python3 -m venv --system-site-packages /venv \
     && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
 ENV PATH=/venv/bin:$PATH \
