@@ -108,7 +108,7 @@ RUN apk add --no-cache \
     py3-pyzmq \
     py3-tqdm \
     py3-yaml
-ARG PYSAYME_VERSION=0.9.0
+ARG PYSAYME_VERSION=0.15.0
 RUN python3 -m venv --system-site-packages /venv \
     && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
 ENV PATH=/venv/bin:$PATH \
@@ -130,9 +130,11 @@ COPY tools tools
 COPY tests/grcompat tests/grcompat
 COPY tests/rtltcp_interop tests/rtltcp_interop
 COPY tests/hardware tests/hardware
+COPY tests/dump1090 tests/dump1090
 RUN black --check tests/grcompat tests/rtltcp_interop tests/hardware tools \
     && pylint tests/grcompat tests/rtltcp_interop tests/hardware tools \
-    && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider
+    && pysayme check --behaviour \
+    && python3 -m pytest -n auto -p xdist -p no:pysayme -p no:cacheprovider
 
 FROM alpine:${ALPINE_VERSION} AS dump1090-deps
 RUN apk add --no-cache \
@@ -142,11 +144,7 @@ RUN apk add --no-cache \
     py3-pylint \
     py3-pytest \
     py3-pytest-xdist
-ARG PYSAYME_VERSION=0.9.0
-RUN python3 -m venv --system-site-packages /venv \
-    && /venv/bin/pip install --no-cache-dir "pysayme==${PYSAYME_VERSION}"
-ENV PATH=/venv/bin:$PATH \
-    HOME=/tmp \
+ENV HOME=/tmp \
     OMP_NUM_THREADS=2 \
     MKL_NUM_THREADS=2 \
     OPENBLAS_NUM_THREADS=2
@@ -163,8 +161,7 @@ COPY pyproject.toml ./
 COPY tests/dump1090 tests/dump1090
 RUN black --check tests/dump1090 \
     && pylint tests/dump1090 \
-    && python3 -m pytest -n auto -p xdist --pysayme-behaviour -p no:cacheprovider \
-        tests/dump1090
+    && python3 -m pytest -n auto -p xdist -p no:cacheprovider tests/dump1090
 
 FROM alpine:${ALPINE_VERSION} AS sdrstream
 COPY --from=build /out/server.deps /tmp/deps
