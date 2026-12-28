@@ -127,3 +127,13 @@ jobs:
             type=gha,scope=amd64
             type=gha,scope=coverage
           cache-to: type=gha,scope=coverage,mode=max
+
+  ci:
+    if: always()
+    needs: [lint, build, grcompat, dump1090, coverage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
